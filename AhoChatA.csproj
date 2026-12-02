@@ -105,6 +105,7 @@
     <Compile Include="SmsForwarder.cs" />
     <Compile Include="SmsInboxWatcher.cs" />
     <Compile Include="IpCameraServer.cs" />
+    <Compile Include="VideoSizePolicy.cs" />
     <Compile Include="IpCameraDiscoverer.cs" />
     <Compile Include="IpCameraActivity.cs" />
     <Compile Include="GpsRadarActivity.cs" />
@@ -162,6 +163,7 @@
     <Compile Include="AboutActivity.cs" />
     <Compile Include="ShareAppHelper.cs" />
     <Compile Include="CameraViewActivity.cs" />
+    <Compile Include="CameraStreamHttp.cs" />
     <Compile Include="StreamViewer.cs" />
     <Compile Include="Mp4Muxer.cs" />
     <Compile Include="TsMuxer.cs" />
@@ -170,6 +172,8 @@
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="VoiceCallManager.cs" />
     <Compile Include="MchatBridge.cs" />
+    <!-- 中转站 HTTP/HTTPS 传输（WebSocket 优先，长轮询兜底） -->
+    <Compile Include="RelayHttpTransport.cs" />
     <Compile Include="NotificationBridge.cs" />
     <!-- 消息通知（带通知栏快捷回复）+ 开机自启 -->
     <Compile Include="ChatNotifier.cs" />
@@ -301,8 +305,6 @@
     <Compile Include="Bitchat\BitchatPacket.cs" />
     <Compile Include="Bitchat\BitchatTransport.cs" />
     <Compile Include="Transport\WlanP2pChannel.cs" />
-    <!-- Wi-Fi Aware（NAN）：链路层真对等（无 GO），Android 8+ 设备支持时启用 -->
-    <Compile Include="Transport\WifiAwareChannel.cs" />
     <!-- 多链路网格路由：跳数控制 + 链路健康统计（中继策略） -->
     <Compile Include="Transport\MeshRouter.cs" />
     <!-- 出站队列：单线程发送 + 指数退避重传 + 超时丢弃（参考 qaul 的 retransmit 与 DTN 托管） -->
@@ -471,6 +473,8 @@
     <AndroidAsset Include="Assets\www\reader\default-sources.js" />
     <AndroidAsset Include="Assets\www\reader\app.js" />
     <!-- 网页版聊天界面（由内置 HTTP 服务对局域网浏览器提供） -->
+    <!-- 共享设计令牌：webui/viewer/www 的 CSS 都 @import 这个文件，必须打包 -->
+    <AndroidAsset Include="Assets\css\spacing-tokens.css" Link="css\spacing-tokens.css" />
     <AndroidAsset Include="Assets\webui\index.html" />
     <AndroidAsset Include="Assets\webui\css\web.css" />
     <AndroidAsset Include="Assets\webui\js\web.js" />

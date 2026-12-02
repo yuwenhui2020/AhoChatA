@@ -389,7 +389,8 @@ namespace AhoChatA
             // 第二行：扫描文件夹 + 仅 TXT/PDF 筛选
             var row2 = new LinearLayout(this) { Orientation = Orientation.Horizontal };
             row2.SetGravity(GravityFlags.CenterVertical);
-            row2.SetPadding(Dp(2), Dp(8), Dp(2), Dp(2));
+            // 与上方胶囊行、副标题统一 16dp 左边距，避免这一行整体左移 14dp
+            row2.SetPadding(Dp(16), Dp(8), Dp(16), Dp(2));
             row2.AddView(Pill(L10n.T("扫描文件夹"), v => OnScanFolder(v)));
             var filterChk = new CheckBox(this)
             {
@@ -426,7 +427,7 @@ namespace AhoChatA
             int local = 0, online = 0;
             foreach (var it in _shelf) { if (it.Type == "local") local++; else online++; }
             _shelfSub.Text = _shelf.Count == 0
-                ? L10n.T("本地与网络书籍都放这里，网页端也能上传")
+                ? L10n.T("本地和在线书籍都在这里，也能从网页上传", "Local and online books live here. You can also upload from the web")
                 : (L10n.T("共 ") + _shelf.Count + L10n.T(" 本 · 本地 ") + local + (online > 0 ? L10n.T(" · 在线 ") + online : ""));
 
             // 「仅 TXT/PDF」筛选：在线书始终显示；本地非 txt/pdf 仅隐藏（仍可打开，不删除）
@@ -585,7 +586,7 @@ namespace AhoChatA
             box.SetPadding(0, Dp(80), 0, Dp(20));
             var t = new TextView(this)
             {
-                Text = L10n.T("已按「仅显示 TXT/PDF」筛选，其它格式的书籍被隐藏。\n关闭上方开关即可显示全部（其它格式仍可正常打开）。"),
+                Text = L10n.T("已隐藏其它格式。关闭上方开关即可显示全部。", "Other formats are hidden. Turn off the switch above to show all books."),
                 TextSize = 13
             };
             t.SetTextColor(new Color(ChipText));
@@ -613,7 +614,7 @@ namespace AhoChatA
 
             var t2 = new TextView(this)
             {
-                Text = L10n.T("点「导入」选 TXT / EPUB，或在电脑浏览器打开\n手机地址「:7790/reader」直接上传阅读"),
+                Text = L10n.T("点「导入」选 TXT 或 EPUB，也能从电脑浏览器上传。", "Tap Import for TXT or EPUB. You can also upload from a browser."),
                 TextSize = 12
             };
             t2.SetTextColor(new Color(TextSub));
@@ -3315,7 +3316,8 @@ namespace AhoChatA
 
             var t2 = new TextView(this)
             {
-                Text = L10n.T("同一局域网内，用电脑浏览器打开上面的地址即可阅读；\n书架上传的 TXT / EPUB 会出现在 App 里，阅读进度、字号、背景色两边同步。"),
+                Text = L10n.T("同一局域网用电脑打开上面的地址。书架和阅读进度会在两端同步。",
+                              "Open the address above on a computer in the same network. Shelf and reading progress stay in sync."),
                 TextSize = 12
             };
             t2.SetTextColor(new Color(TextSub));
@@ -3646,7 +3648,8 @@ namespace AhoChatA
             {
                 var t = new TextView(this)
                 {
-                    Text = L10n.T("暂无书源。\n\n打开时会自动拉取内置推荐书源；也可手动：\n· 粘贴 legado 书源 JSON（数组或单个对象）\n· 选择 .json 文件\n· 填一个书源 JSON 的网址\n· 点「恢复内置」一键导入推荐书源\n\n导入后勾选框控制是否参与搜索。"),
+                    Text = L10n.T("暂无书源。打开时会自动导入推荐书源。也可粘贴 JSON、选文件或填网址。",
+                                  "No sources yet. Built-in sources load on first open. You can also paste JSON, pick a file or enter a URL."),
                     TextSize = 12.5f
                 };
                 t.SetTextColor(new Color(ThSub));
@@ -3854,7 +3857,7 @@ namespace AhoChatA
 
             var intro = new TextView(this)
             {
-                Text = L10n.T("粘贴小说目录页或详情页链接，自动识别站点规则并列出章节；勾选后按章下载。"),
+                Text = L10n.T("粘贴目录页或详情页链接，选好章节后下载。", "Paste a contents or detail page link, pick chapters and download."),
                 TextSize = 12.5f
             };
             intro.SetTextColor(new Color(TextSub));

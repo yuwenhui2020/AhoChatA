@@ -290,7 +290,27 @@
                     android:layout_marginLeft="0dp"
                     android:background="#c6c6c8" />
 
-                <!-- 本机预览 -->
+                <!-- 本机实时预览：与共享共用同一路摄像头采集，不通过 HTTP 回拉 -->
+                <FrameLayout
+                    android:id="@+id/ipPreviewFrame"
+                    android:layout_width="match_parent"
+                    android:layout_height="200dp"
+                    android:layout_marginLeft="16dp"
+                    android:layout_marginRight="16dp"
+                    android:background="#08090b"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/ipPreviewHint"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:gravity="center"
+                        android:padding="16dp"
+                        android:text="开始摄像头共享后显示本机实时画面"
+                        android:textColor="#ffffff"
+                        android:textSize="14sp" />
+                </FrameLayout>
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -298,22 +318,24 @@
                     android:gravity="center_vertical"
                     android:paddingLeft="16dp"
                     android:paddingRight="16dp"
-                    android:paddingTop="16dp"
-                    android:paddingBottom="16dp">
+                    android:paddingTop="8dp"
+                    android:paddingBottom="12dp">
 
                     <TextView
                         android:id="@+id/ipPreview"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="本机预览（自测 / 当镜子）"
+                        android:text="本机实时预览"
                         android:textColor="#1c1c1e"
-                        android:textSize="16sp" />
+                        android:textSize="15sp" />
 
                     <TextView
                         android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="打开"
+                        android:layout_height="40dp"
+                        android:gravity="center"
+                        android:minWidth="56dp"
+                        android:text="全屏"
                         android:textColor="#007aff"
                         android:textSize="13sp" />
                 </LinearLayout>

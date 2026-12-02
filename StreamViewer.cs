@@ -40,7 +40,6 @@ namespace AhoChatA
         private long _queuedBytes;
         private bool _awaitKey;
         private bool _closed;
-        private int _errors;
         private Thread _thread;
 
         private long _dropped;
@@ -180,35 +179,17 @@ namespace AhoChatA
                     {
                         _ns.Write(data, 0, data.Length);
                         Interlocked.Increment(ref _sent);
-                        _errors = 0;
                     }
                     catch (Exception ex)
                     {
                         if (_closed) break;
 
-                        if (IsHardClose(ex))
-                        {
-                            Log.Warn("IpCam", "查看端断开：" + Remote + "（" + ex.Message + "）");
-                            break;
-                        }
-
-                        // 只是这一下写不出去（对端缓冲满）：丢积压、等下一个关键帧，连接保留
-                        lock (_q)
-                        {
-                            _queue.Clear();
-                            _queuedBytes = 0;
-                            _awaitKey = true;
-                        }
+                        // TCP 写失败（包括超时）可能已发出半个包；继续复用会让 /frames、
+                        // /mjpeg 的长度前缀永久错位。拥塞只丢尚未发送的队列；写失败交给查看端重连。
                         Interlocked.Increment(ref _dropped);
                         RaiseCongestion();
-
-                        _errors++;
-                        if (_errors >= 6)
-                        {
-                            Log.Warn("IpCam", "查看端连续写失败，放弃：" + Remote);
-                            break;
-                        }
-                        try { Thread.Sleep(40); } catch (ThreadInterruptedException) { break; }
+                        Log.Warn("IpCam", "查看端写入失败，关闭连接：" + Remote + "（" + ex.Message + "）");
+                        break;
                     }
                 }
             }
@@ -222,24 +203,5 @@ namespace AhoChatA
             }
         }
 
-        /// <summary>写超时属于"暂时跟不上"，不该断开；其余（连接重置/已关闭）才视为真的断开。</summary>
-        private static bool IsHardClose(Exception ex)
-        {
-            if (ex is ObjectDisposedException) return true;
-
-            var se = ex as SocketException ?? ex.InnerException as SocketException;
-            if (se == null) return true;
-
-            switch (se.SocketErrorCode)
-            {
-                case SocketError.TimedOut:
-                case SocketError.WouldBlock:
-                case SocketError.IOPending:
-                case SocketError.TryAgain:
-                    return false;
-                default:
-                    return true;
-            }
-        }
     }
 }

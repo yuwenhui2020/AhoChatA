@@ -61,10 +61,26 @@ namespace AhoChatA.Music
         public static List<int> Order = new List<int>();   // 播放顺序（随机时为打乱后的索引）
         public static int OrderPos = -1;
 
-        public static Song Current =>
-            OrderPos >= 0 && OrderPos < Order.Count &&
-            Order[OrderPos] >= 0 && Order[OrderPos] < Queue.Count
-                ? Queue[Order[OrderPos]] : null;
+        public static Song Current
+        {
+            get
+            {
+                // 播放回调线程与 UI 线程会并发改队列。原写法在一次表达式里连续索引
+                // Order[OrderPos] 两次、Queue[...] 一次，两次取值之间若被 Clear/Move
+                // 重建即越界闪退。这里先取局部快照，最多读到旧值或 null，不再抛异常。
+                try
+                {
+                    var queue = Queue;
+                    var order = Order;
+                    int pos = OrderPos;
+                    if (pos < 0 || pos >= order.Count) return null;
+                    int idx = order[pos];
+                    if (idx < 0 || idx >= queue.Count) return null;
+                    return queue[idx];
+                }
+                catch { return null; }
+            }
+        }
 
         public static bool IsPlaying
         {

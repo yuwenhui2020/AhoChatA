@@ -114,6 +114,7 @@ namespace AhoChatA
             public bool SelfOk;
             public double SelfLat, SelfLon, SelfAlt;
             public float SelfBearing, SelfAcc;
+            public string Diag;
             public readonly List<PeerInfo> Peers = new List<PeerInfo>();
         }
 
@@ -160,7 +161,7 @@ namespace AhoChatA
 
             var tip = new TextView(this)
             {
-                Text = L10n.T("打开页面后本机位置会广播给在线设备；对方也需开启位置共享才能互相看到。"),
+                Text = L10n.T("进入页面后本机位置会共享给在线设备。对方也要开启位置共享。", "Your location is shared with online devices while this page is open. The other side needs sharing enabled too."),
                 TextSize = 12f, Gravity = GravityFlags.Center
             };
             tip.SetTextColor(palette.SubText);
@@ -219,6 +220,8 @@ namespace AhoChatA
             try
             {
                 var o = JObject.Parse(json);
+                if (o["diag"] != null && o["diag"].Type != JTokenType.Null)
+                    s.Diag = (string)o["diag"];
                 if (o["self"] != null && o["self"].Type != JTokenType.Null)
                 {
                     s.SelfLat = Num(o["self"]["lat"]);
@@ -272,7 +275,11 @@ namespace AhoChatA
 
         private void UpdateStatus(GpsSnapshot s)
         {
-            status.Text = (s.SelfOk ? L10n.T("本机定位已就绪") : L10n.T("本机定位尚未获取"))
+            // 拿不到定位时把桥接层的诊断原因直接显示出来（权限 / 开关 / 等待信号 / 上次已知位置），
+            // 不再只显示笼统的「尚未获取」，用户能知道该去开开关还是等信号。
+            string head = s.SelfOk ? L10n.T("本机定位已就绪")
+                        : (string.IsNullOrEmpty(s.Diag) ? L10n.T("本机定位尚未获取") : s.Diag);
+            status.Text = head
                         + L10n.T("  ·  朝向 ") + s.SelfBearing.ToString("0", CultureInfo.InvariantCulture) + "°"
                         + L10n.T("  ·  附近设备 ") + s.Peers.Count
                         + (s.SelfAcc > 0 ? L10n.T("  ·  精度 ±") + s.SelfAcc.ToString("0.0", CultureInfo.InvariantCulture) + " m" : "");

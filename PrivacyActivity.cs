@@ -131,7 +131,7 @@ namespace AhoChatA
             var st = new TextView(this) { Text = L10n.T("防截屏 / 防录屏"), TextSize = IosStyle.BodySize };
             st.SetTextColor(TextMain);
             secureCol.AddView(st);
-            var sd = new TextView(this) { Text = L10n.T("开启后，其他应用录屏或截屏时，聊天与通话画面会是黑屏"), TextSize = IosStyle.CaptionSize };
+            var sd = new TextView(this) { Text = L10n.T("开启后录屏或截屏只会得到黑屏。", "Captures show a black screen when enabled."), TextSize = IosStyle.CaptionSize };
             sd.SetTextColor(TextSub);
             sd.SetPadding(0, Dp(3), Dp(8), 0);
             secureCol.AddView(sd);
@@ -152,7 +152,7 @@ namespace AhoChatA
 
             var note = new TextView(this)
             {
-                Text = L10n.T("开启后需要重新进入聊天页/通话页才会生效。"),
+                Text = L10n.T("重新进入聊天页或通话页后生效。", "Reopen chat or calls to apply."),
                 TextSize = IosStyle.CaptionSize
             };
             note.SetTextColor(TextSub);
@@ -174,9 +174,8 @@ namespace AhoChatA
             otpCol.AddView(ot);
             var od = new TextView(this)
             {
-                Text = L10n.T("开启后，浏览器访问本机网页端 / 文件 / 画笔前要先输 6 位口令；口令显示在")
-                     + L10n.T("「设备」页「本机」下方，每 30 秒变一次，每台设备各有一套。")
-                     + L10n.T("摄像头与屏幕共享不校验（播放器输不了验证码）。"),
+                Text = L10n.T("网页访问需要 6 位动态口令。口令在「设备」页，每 30 秒更新。摄像头和屏幕共享不校验。",
+                              "Web access needs a 6-digit code from the Devices page. It changes every 30 seconds. Camera and screen sharing skip the check."),
                 TextSize = IosStyle.CaptionSize
             };
             od.SetTextColor(TextSub);
@@ -211,12 +210,8 @@ namespace AhoChatA
             /* ---- 说明 ---- */
             var explain = new TextView(this)
             {
-                Text = L10n.T("为什么不能直接显示「哪个 App 正在录音」？\n") +
-                       L10n.T("Android 只允许系统组件（设置里的隐私指示器）知道具体包名，普通应用最多只能拿到") +
-                       L10n.T("「当前存在录音会话」这类匿名状态。所以这里做的是两件事：\n") +
-                       L10n.T("① 实时告诉你本机的摄像头 / 麦克风 / 屏幕现在有没有被占用；\n") +
-                       L10n.T("② 把系统里申请了这些敏感权限的应用列出来，你点进去就能关掉权限。\n") +
-                       L10n.T("看到麦克风被占用、本机又没在通话时，按上面的清单逐个排查最有效。"),
+                Text = L10n.T("Android 只允许系统知道具体包名。这里显示本机占用状态，并列出申请敏感权限的应用，方便逐个排查。",
+                              "Android only lets the system see exact package names. This page shows local sharing state and apps with sensitive permissions."),
                 TextSize = IosStyle.CaptionSize
             };
             explain.SetTextColor(TextSub);

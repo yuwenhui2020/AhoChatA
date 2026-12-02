@@ -512,7 +512,15 @@ namespace AhoChatA
             try
             {
                 var bytes = Convert.FromBase64String(b64);
-                var bmp = BitmapFactory.DecodeByteArray(bytes, 0, bytes.Length);
+                // 对方发来的封面可能是原始大图（几 MB、数千像素），列表卡片直接全尺寸解码
+                // 会 OOM。先量尺寸再按 512 上限采样，与 MusicActivity.LoadOnlineCover 一致。
+                var probe = new BitmapFactory.Options { InJustDecodeBounds = true };
+                BitmapFactory.DecodeByteArray(bytes, 0, bytes.Length, probe);
+                int sample = 1;
+                while (probe.OutWidth > 0 && probe.OutWidth / (sample * 2) >= 512) sample *= 2;
+                while (probe.OutHeight > 0 && probe.OutHeight / (sample * 2) >= 512 && sample < 16) sample *= 2;
+                var bmp = BitmapFactory.DecodeByteArray(bytes, 0, bytes.Length,
+                    new BitmapFactory.Options { InSampleSize = sample });
                 if (bmp == null) return;
                 try { _coverBitmap?.Recycle(); } catch { }
                 _coverBitmap = bmp;

@@ -930,7 +930,7 @@ namespace AhoChatA
 
             var hint = new TextView(this)
             {
-                Text = L10n.T("只有勾选「检索」的目录会被扫描；音乐 / 视频 / 图片可分别指定，\n避免把下载、相机里的无关文件加入列表。"),
+                Text = L10n.T("只扫描勾选的目录。音乐、视频和图片可分别选择。", "Only checked folders are scanned. Music, video and photos can be selected separately."),
                 TextSize = 12
             };
             hint.SetTextColor(new Color(TextSub));
@@ -1221,7 +1221,7 @@ namespace AhoChatA
 
             var hint = new TextView(this)
             {
-                Text = L10n.T("在歌曲列表右侧的「更多」里可「设为喜欢 / 加入歌单 / 分享 / 从列表移除」。"),
+                Text = L10n.T("歌曲右侧「更多」可设喜欢、加歌单、分享或移出列表。", "Use More beside a song to favorite, add to a playlist, share or remove it."),
                 TextSize = 11
             };
             hint.SetTextColor(new Color(TextSub));
@@ -1378,7 +1378,7 @@ namespace AhoChatA
                 rows.RemoveAllViews();
                 var songs = PlaylistStore.SongsOf(id);
                 tip.Text = songs.Count == 0
-                    ? L10n.T("还没有歌曲。到歌曲列表点右侧「更多」→「加入歌单」。")
+                    ? L10n.T("还没有歌曲。在歌曲列表点「更多」加入歌单。", "No songs yet. Use More in the song list to add some.")
                     : L10n.T("共 ") + songs.Count + L10n.T(" 首 · 点击播放，右侧「更多」可移出或分享");
                 for (int k = 0; k < songs.Count; k++)
                 {
@@ -2239,9 +2239,26 @@ namespace AhoChatA
         {
             if (s == null || string.IsNullOrEmpty(s.CoverPath)) return null;
             Bitmap b;
-            if (_coverCache.TryGetValue(s.Path, out b) && b != null && !b.IsRecycled) return b;
+            // 锁内查，避免与后台封面补齐线程并发写坏 Dictionary 内部结构
+            lock (_coverCache)
+            {
+                if (_coverCache.TryGetValue(s.Path, out b) && b != null && !b.IsRecycled) return b;
+            }
+            // 解码放锁外（磁盘 IO + Bitmap 解码较慢），与 _onlineCoverCache 模式一致
             b = MusicLibrary.LoadCover(s, px);
-            if (b != null) _coverCache[s.Path] = b;
+            if (b != null)
+            {
+                lock (_coverCache)
+                {
+                    // 容量上限，防止长会话静态度假缓存无限增长导致 GC 压力 / OOM
+                    if (_coverCache.Count >= 200 && !_coverCache.ContainsKey(s.Path))
+                    {
+                        var first = new List<string>(_coverCache.Keys)[0];
+                        _coverCache.Remove(first);
+                    }
+                    _coverCache[s.Path] = b;
+                }
+            }
             return b;
         }
 
@@ -2675,7 +2692,7 @@ namespace AhoChatA
             box.SetPadding(Dp(18), Dp(8), Dp(12), Dp(2));
             var tip = new TextView(this)
             {
-                Text = L10n.T("点击歌曲切换；右侧 × 把该项移出播放列表（不会删除文件）"),
+                Text = L10n.T("点歌曲切换。右侧 × 移出播放列表，不会删除文件。", "Tap a song to play. Use × to remove it from the queue without deleting the file."),
                 TextSize = 11
             };
             tip.SetTextColor(new Color(TextSub));

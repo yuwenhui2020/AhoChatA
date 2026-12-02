@@ -576,6 +576,13 @@ namespace AhoChatA
             if (path == "/" || string.IsNullOrEmpty(path))
                 path = "/index.html";
 
+            // 共享设计令牌同上：www/css/app.css 与 www/reader/reader.css 也 @import 这个文件。
+            if (path != null && path.Equals("/css/spacing-tokens.css", StringComparison.OrdinalIgnoreCase))
+            {
+                var tok = OpenAsset("css/spacing-tokens.css");
+                if (tok != null) { SendAsset(ctx, tok, "css/spacing-tokens.css"); return; }
+            }
+
             var rel = Sanitize(path).TrimStart('/');
 
             // 1) 优先从 APK assets 直接读取（最可靠，不经过解压目录）
@@ -802,6 +809,12 @@ namespace AhoChatA
                 if (path.Equals("/api/autoreceive", StringComparison.OrdinalIgnoreCase))
                 {
                     ServeAutoReceiveApi(ctx, req);
+                    return;
+                }
+                // 中转站：网页端读取状态、添加/删除 http(s) 或传统中转地址
+                if (path.Equals("/api/relay", StringComparison.OrdinalIgnoreCase))
+                {
+                    ServeRelayApi(ctx, req);
                     return;
                 }
 
@@ -3213,6 +3226,15 @@ namespace AhoChatA
             var res = ctx.Response;
             if (path == "/" || string.IsNullOrEmpty(path))
                 path = "/index.html";
+
+            // 共享设计令牌：webui/viewer 的 CSS 用 @import ../css/spacing-tokens.css 引用，
+            // 解析后落到 /css/spacing-tokens.css，但文件实际在 assets/css/ 而非 webui/css/。
+            // 这里显式映射，避免 404 导致间距/圆角/层级令牌全部失效。
+            if (path != null && path.Equals("/css/spacing-tokens.css", StringComparison.OrdinalIgnoreCase))
+            {
+                var tok = OpenAsset("css/spacing-tokens.css");
+                if (tok != null) { SendAsset(ctx, tok, "css/spacing-tokens.css"); return; }
+            }
 
             // 防目录穿越
             var rel = Sanitize(path).TrimStart('/');

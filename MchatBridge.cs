@@ -210,9 +210,6 @@ namespace AhoChatA
         private readonly WlanP2pChannel p2p;
         private volatile bool p2pEnabled;
 
-        // ===== Wi-Fi Aware（NAN）：无 GO 的真对等发现/直连（Android 8+，设备支持时启用）=====
-        private WifiAwareChannel wifiAware;
-
         // ===== 全渠道接入（无网自组网恢复）：无 Wi-Fi 局域网时一键拉起所有离线链路 =====
         /// <summary>
         /// 是否开启「全渠道接入」。开启后，当设备检测不到任何可用私网网卡
@@ -844,6 +841,75 @@ namespace AhoChatA
             return true;
         }
 
+        /// <summary>
+        /// 判断 URL 里是否显式写了端口。IPv6 的冒号只在方括号内部时不算端口。
+        /// </summary>
+        private static bool UrlHasExplicitPort(string url)
+        {
+            var s = (url ?? "").Trim();
+            int schemeEnd = s.IndexOf("://", StringComparison.Ordinal);
+            if (schemeEnd < 0) return false;
+            int start = schemeEnd + 3;
+            // 权限段到第一个 / ? # 为止
+            int end = s.Length;
+            for (int i = start; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '/' || c == '?' || c == '#') { end = i; break; }
+            }
+            var authority = s.Substring(start, end - start);
+            // 去掉可能的用户信息
+            int at = authority.LastIndexOf('@');
+            if (at >= 0) authority = authority.Substring(at + 1);
+            if (authority.StartsWith("[", StringComparison.Ordinal))
+            {
+                int close = authority.IndexOf(']');
+                return close >= 0 && close + 1 < authority.Length && authority[close + 1] == ':';
+            }
+            return authority.IndexOf(':') >= 0;
+        }
+
+        /// <summary>
+        /// 解析中转站地址：
+        ///   - 带 http:// 或 https:// 前缀 → 新的 HTTP(S) 中转，缺省端口固定为 7790（网关端口），
+        ///     显式写出的端口仍然优先，URL 里统一带上端口便于展示与复制；
+        ///   - 无前缀的裸地址（IP:端口 / [IPv6]:端口 / 域名:端口）→ 原来的 TCP 中转，
+        ///     端口 0 表示未指定，交给调用方补默认值。
+        /// 这样粘贴 http://192.168.1.23 就能直接用，不必再去找端口。
+        /// </summary>
+        public static bool ParseRelayAddress(string input, out string host, out int port, out string url)
+        {
+            host = ""; port = 0; url = "";
+            var s = (input ?? "").Trim();
+            if (s.Length == 0) return false;
+
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                System.Uri u;
+                if (!System.Uri.TryCreate(s, System.UriKind.Absolute, out u)) return false;
+                if (string.IsNullOrEmpty(u.Host)) return false;
+                var scheme = u.Scheme.ToLowerInvariant();
+                var h = u.Host;
+                if (h.IndexOf(':') >= 0 && !h.StartsWith("[", StringComparison.Ordinal)) h = "[" + h + "]";
+                host = NormalizeHost(h);
+                // 未显式写端口时统一落到 7790，这是 App 对外网关端口，避免用户找不到端口。
+                // 用原始串判断端口是否显式给出（Uri.IsDefaultPort 会把手写的 :80/:443 也算默认）。
+                int effective = UrlHasExplicitPort(s) ? u.Port : WebServer.ExternalPort;
+                port = effective;
+                var path = u.AbsolutePath;
+                if (path == "/") path = "";
+                while (path.EndsWith("/", StringComparison.Ordinal)) path = path.Substring(0, path.Length - 1);
+                url = scheme + "://" + h + ":" + effective + path;
+                return true;
+            }
+
+            // 无前缀一律保持原中转语义，绝不误判成 HTTP(S)。
+            if (!ParseHostPort(s, out host, out port)) return false;
+            host = NormalizeHost(host);
+            return !string.IsNullOrEmpty(host);
+        }
+
         /// <summary>仅格式化 IP：IPv6 加方括号（便于与端口拼接展示）。</summary>
         private static string FormatIpOnly(string addr)
         {
@@ -863,15 +929,24 @@ namespace AhoChatA
             return port > 0 ? h + ":" + port : h;
         }
 
-        /// <summary>向某个地址发 hello + probe（建立/刷新登记）。IPv6 与自定义端口都走这里。</summary>
-        private void SendHandshake(string host, int port)
+        /// <summary>中转站的可读形式：http(s) 端点直接回 URL，否则回 host:port。</summary>
+        private static string FormatRelay(RelayEndpoint r)
         {
+            if (r == null) return "";
+            if (!string.IsNullOrEmpty(r.Url)) return r.Url;
+            return FormatHostPort(r.Host, r.Port);
+        }
+
+        /// <summary>向某个地址发 hello + probe（建立/刷新登记）。IPv6 与自定义端口都走这里。</summary>
+        private void SendHandshake(RelayEndpoint relay)
+        {
+            if (relay == null) return;
             var peer = new Peer
             {
                 Id = "",
                 Name = "",
-                Address = NormalizeHost(host),
-                Port = port > 0 ? port : DefaultTcpPort,
+                Address = NormalizeHost(relay.Host),
+                Port = relay.Port > 0 ? relay.Port : DefaultTcpPort,
                 LastSeen = SysEnv.TickCount
             };
             var hello = new Dictionary<string, object>
@@ -884,36 +959,46 @@ namespace AhoChatA
                 ["rd"] = RdHostServer.AdvertisedPort,
                 ["dc"] = RdHostServer.AdvertisedCode
             };
-            SendFrameTo(peer, JsonConvert.SerializeObject(hello), null);
+            SendFrameTo(relay, JsonConvert.SerializeObject(hello), null);
             hello["t"] = "probe";
-            try { SendFrameTo(peer, JsonConvert.SerializeObject(hello), null); } catch { }
-            Android.Util.Log.Info("Mchat", "握手中转站 → " + FormatHostPort(peer.Address, peer.Port));
+            try { SendFrameTo(relay, JsonConvert.SerializeObject(hello), null); } catch { }
+            Android.Util.Log.Info("Mchat", "握手中转站 → " + FormatRelay(relay));
         }
 
         /// <summary>添加（并持久化）一个中转站地址。支持 IPv4 / IPv6 / 域名与自定义端口。</summary>
         public bool AddStaticRelay(string host, int port)
         {
-            string h; int inlinePort;
-            if (!ParseHostPort(host, out h, out inlinePort)) return false;
-            h = NormalizeHost(h);
+            string h; int inlinePort; string url;
+            // host 参数允许直接传用户粘贴的完整 URL；旧调用方传 host + port 时继续兼容。
+            if (!ParseRelayAddress(host, out h, out inlinePort, out url)) return false;
             if (string.IsNullOrEmpty(h)) return false;
-            if (port <= 0) port = inlinePort;
+            if (!string.IsNullOrEmpty(url)) port = inlinePort;
+            else if (port <= 0) port = inlinePort;
             if (port <= 0) port = DefaultTcpPort;
+            h = NormalizeHost(h);
 
+            var ep = new RelayEndpoint { Host = h, Port = port, Url = string.IsNullOrEmpty(url) ? null : url };
             lock (staticRelays)
             {
                 foreach (var r in staticRelays)
-                    if (string.Equals(r.Host, h, StringComparison.OrdinalIgnoreCase) && r.Port == port)
+                {
+                    if (!string.IsNullOrEmpty(ep.Url) && !string.IsNullOrEmpty(r.Url))
+                    {
+                        if (string.Equals(r.Url, ep.Url, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    else if (string.IsNullOrEmpty(ep.Url) && string.IsNullOrEmpty(r.Url)
+                             && string.Equals(r.Host, h, StringComparison.OrdinalIgnoreCase) && r.Port == port)
                         return true;
-                staticRelays.Add(new RelayEndpoint { Host = h, Port = port });
+                }
+                staticRelays.Add(ep);
             }
             SaveStaticRelays();
             // 配置中继站只是新增一条联网通信渠道，本地局域网发现与聊天保持不变
             try { ApplyRelayModeRestrictions(); } catch { }
-            // 握手要建 TCP 连接，放到后台，避免卡住调用方（多为 UI 线程）
+            // 握手要建连接，放到后台，避免卡住调用方（多为 UI 线程）
             Task.Run(() =>
             {
-                try { SendHandshake(h, port); }
+                try { SendHandshake(ep); }
                 catch (Exception ex) { Android.Util.Log.Warn("Mchat", "中转站握手失败: " + ex.Message); }
             });
             return true;
@@ -922,23 +1007,66 @@ namespace AhoChatA
         /// <summary>移除一个中转站。</summary>
         public bool RemoveStaticRelay(string host, int port)
         {
-            var h = NormalizeHost(host);
-            if (string.IsNullOrEmpty(h)) return false;
+            string h; int p; string url;
+            if (!ParseRelayAddress(host, out h, out p, out url))
+            {
+                h = NormalizeHost(host);
+                url = "";
+            }
+            if (string.IsNullOrEmpty(url) && string.IsNullOrEmpty(h)) return false;
             bool removed = false;
             lock (staticRelays)
+            {
                 removed = staticRelays.RemoveAll(r =>
-                    string.Equals(r.Host, h, StringComparison.OrdinalIgnoreCase) && r.Port == port) > 0;
+                {
+                    if (!string.IsNullOrEmpty(url) || !string.IsNullOrEmpty(r.Url))
+                        return !string.IsNullOrEmpty(url) && !string.IsNullOrEmpty(r.Url)
+                               && string.Equals(r.Url, url, StringComparison.OrdinalIgnoreCase);
+                    return string.Equals(r.Host, h, StringComparison.OrdinalIgnoreCase) && r.Port == port;
+                }) > 0;
+            }
             if (removed) SaveStaticRelays();
             return removed;
         }
 
-        /// <summary>当前配置的中转站（"host:port"，IPv6 带方括号）。</summary>
+        /// <summary>当前配置的中转站（http(s) URL 或 "host:port"，IPv6 带方括号）。</summary>
         public List<string> GetStaticRelays()
         {
             var list = new List<string>();
             lock (staticRelays)
-                foreach (var r in staticRelays) list.Add(FormatHostPort(r.Host, r.Port));
+                foreach (var r in staticRelays) list.Add(FormatRelay(r));
             return list;
+        }
+
+        /// <summary>
+        /// 中转站状态快照，供网页端展示与配置。每条含地址、类型（http/tcp）、
+        /// http 通道当前实际模式（websocket / longpoll / off）与本机网关地址。
+        /// </summary>
+        public object RelayStatus()
+        {
+            var items = new List<object>();
+            lock (staticRelays)
+            {
+                foreach (var r in staticRelays)
+                {
+                    bool http = !string.IsNullOrEmpty(r.Url);
+                    items.Add(new
+                    {
+                        address = FormatRelay(r),
+                        type = http ? "http" : "tcp",
+                        mode = http ? RelayHttpClient.ChannelMode(r.Url) : "tcp",
+                        host = r.Host,
+                        port = r.Port
+                    });
+                }
+            }
+            return new
+            {
+                items = items,
+                localHttp = WebServer.BaseUrl,
+                defaultPort = WebServer.ExternalPort,
+                count = items.Count
+            };
         }
 
         private void SaveStaticRelays()
@@ -967,10 +1095,16 @@ namespace AhoChatA
                     foreach (var r in list)
                     {
                         if (r == null || string.IsNullOrEmpty(r.Host)) continue;
-                        if (r.Port <= 0) r.Port = DefaultTcpPort;
-                        if (!staticRelays.Exists(x => string.Equals(x.Host, r.Host, StringComparison.OrdinalIgnoreCase)
-                                                      && x.Port == r.Port))
-                            staticRelays.Add(r);
+                        if (string.IsNullOrEmpty(r.Url) && r.Port <= 0) r.Port = DefaultTcpPort;
+                        bool exists = staticRelays.Exists(x =>
+                        {
+                            if (!string.IsNullOrEmpty(x.Url) || !string.IsNullOrEmpty(r.Url))
+                                return !string.IsNullOrEmpty(x.Url) && !string.IsNullOrEmpty(r.Url)
+                                       && string.Equals(x.Url, r.Url, StringComparison.OrdinalIgnoreCase);
+                            return string.Equals(x.Host, r.Host, StringComparison.OrdinalIgnoreCase)
+                                   && x.Port == r.Port;
+                        });
+                        if (!exists) staticRelays.Add(r);
                     }
                 }
             }
@@ -988,7 +1122,7 @@ namespace AhoChatA
             lock (staticRelays) copy = new List<RelayEndpoint>(staticRelays);
             foreach (var r in copy)
             {
-                try { SendHandshake(r.Host, r.Port); } catch { }
+                try { SendHandshake(r); } catch { }
             }
         }
 
@@ -4328,7 +4462,7 @@ namespace AhoChatA
                             || string.Equals(src, ChanLink.P2p, StringComparison.Ordinal);
                 if (!lanLink)
                 {
-                    mesh.NoteDrop(source, L10n.T("mesh 频道仅允许局域网传输"));
+                    // 这是 mesh 的正常策略，不是传输故障：不计入错误，也不打扰用户。
                     return;
                 }
                 if (!LanPeerGate.IsConfirmed(Msg.Str(msg, "from")))
@@ -6286,6 +6420,7 @@ namespace AhoChatA
                     if (item.Relay) mesh.NoteRelayOut(ChanLink.Lan);
                     return SendOutcome.Sent;
                 }
+
             }
             return SendOutcome.Failed;
         }
@@ -6628,7 +6763,7 @@ namespace AhoChatA
 
         private bool LoadFullChannelPref()
         {
-            // 默认开启：无 Wi-Fi 局域网时自动启用离线链路（蓝牙/WLAN Direct/Wi-Fi Aware），用户无感。
+            // 默认开启：无 Wi-Fi 局域网时自动启用离线链路（蓝牙/WLAN Direct），用户无感。
             try { return context.GetSharedPreferences("Mchat", FileCreationMode.Private).GetBoolean("fullChannel", true); }
             catch { return true; }
         }
@@ -6682,55 +6817,12 @@ namespace AhoChatA
                 if (p2p != null) p2p.AutoConnect = true;   // 无感自组网：发现即自动连接
                 // 蓝牙仅在「没有 Wi-Fi 局域网」时启用（用户要求），有 Wi-Fi 时不占蓝牙也不增加重复链路
                 if (!scanEnabled && !BitchatEnabled) EnableBitchat();
-                EnableWifiAware();
-                Emit("fullchannel", new { enabled = true, p2p = P2pEnabled, bitchat = BitchatEnabled, aware = WifiAwareEnabled });
+                Emit("fullchannel", new { enabled = true, p2p = P2pEnabled, bitchat = BitchatEnabled });
             }
             catch (Exception ex)
             {
                 Android.Util.Log.Error("FullChannel", "应用失败: " + ex.Message);
             }
-        }
-
-        /// <summary>Wi-Fi Aware（NAN）链路是否已启用。</summary>
-        public bool WifiAwareEnabled => wifiAware != null && wifiAware.Enabled;
-
-        /// <summary>启用 Wi-Fi Aware（NAN）：无 GO 的真对等发现/直连。设备不支持时静默降级。</summary>
-        public void EnableWifiAware()
-        {
-            try
-            {
-                if (wifiAware == null)
-                {
-                    wifiAware = new WifiAwareChannel(context);
-                    wifiAware.OnLog = m => Android.Util.Log.Info("WifiAware", m);
-                    wifiAware.OnPeersChanged = () => Emit("wifiAware", GetWifiAwareStatus());
-                    wifiAware.OnStateChanged = ok => Emit("wifiAware", GetWifiAwareStatus());
-                }
-                wifiAware.Enable();
-            }
-            catch (Exception ex)
-            {
-                Android.Util.Log.Warn("WifiAware", "启用失败: " + ex.Message);
-            }
-        }
-
-        public void DisableWifiAware()
-        {
-            try { wifiAware?.Disable(); } catch { }
-        }
-
-        public object GetWifiAwareStatus()
-        {
-            try
-            {
-                return new
-                {
-                    enabled = WifiAwareEnabled,
-                    peers = wifiAware != null ? wifiAware.LinkedCount : 0,
-                    lastError = wifiAware?.LastError
-                };
-            }
-            catch { return new { enabled = false, peers = 0 }; }
         }
 
         /// <summary>关闭全渠道接入：不再自动拉起离线链路（手动链路仍按各自开关生效）。</summary>
@@ -7627,7 +7719,8 @@ namespace AhoChatA
             }
         }
 
-        private void OnFrameReceived(string headerJson, byte[] body, string fromAddress)
+        private void OnFrameReceived(string headerJson, byte[] body, string fromAddress,
+                                     bool forceViaRelay = false, string linkOverride = null)
         {
             try
             {
@@ -7686,7 +7779,7 @@ namespace AhoChatA
                             // 中继那边的设备不纳入本地发现：来自中继端点的 hello 标记为 ViaRelay，
                             // 三个设备列表出口会统一过滤，避免远端设备混进「附近设备」。
                             // 本地局域网对端仍按原样登记，连中继不影响局域网发现与聊天。
-                            bool viaRelay = IsRelayEndpointAddress(fromAddress);
+                            bool viaRelay = forceViaRelay || IsRelayEndpointAddress(fromAddress);
                             Peer exist;
                             if (hid != null && peers.TryGetValue(hid, out exist) && exist != null)
                             {
@@ -7720,8 +7813,12 @@ namespace AhoChatA
                 // 普通消息的分发与去重都在 IngestIncoming 内统一完成。
                 // WLAN Direct 与局域网共用同一个 TCP 入站口，这里按对端地址区分来源，
                 // 否则 P2P 来的消息会被误标成「局域网」（界面/统计都跟着错）。
-                string srcLink = "lan";
-                try { if (IsP2pAddress(fromAddress)) srcLink = ChanLink.P2p; } catch { }
+                string srcLink = linkOverride;
+                if (string.IsNullOrEmpty(srcLink))
+                {
+                    srcLink = ChanLink.Lan;
+                    try { if (IsP2pAddress(fromAddress)) srcLink = ChanLink.P2p; } catch { }
+                }
                 IngestIncoming(msg, body, fromAddress, srcLink);
             }
             catch (Exception ex)
@@ -7851,15 +7948,37 @@ namespace AhoChatA
                 if (dup) continue;
                 try
                 {
-                    SendFrameTo(new Peer { Address = r.Host, Port = r.Port }, headerJson, body);
+                    SendFrameTo(r, headerJson, body);
                     okCount++;
                 }
                 catch (Exception ex)
                 {
-                    Android.Util.Log.Warn("Mchat", "投递中转站 " + FormatHostPort(r.Host, r.Port) + " 失败: " + ex.Message);
+                    Android.Util.Log.Warn("Mchat", "投递中转站 " + FormatRelay(r) + " 失败: " + ex.Message);
                 }
             }
             return okCount;
+        }
+
+        /// <summary>
+        /// 投递一帧给静态中转站：http(s) 端点走 HTTP 传输层（WS 优先 / POST 兜底），
+        /// 传统地址仍走原有 TCP 短连接，帧内容完全一致。
+        /// </summary>
+        private void SendFrameTo(RelayEndpoint relay, string headerJson, byte[] body)
+        {
+            if (relay == null) return;
+            if (!string.IsNullOrEmpty(relay.Url))
+            {
+                RelayHttpClient.SendFrame(relay.Url, SelfId,
+                    RelayHttpTransport.BuildFrame(headerJson, body));
+                return;
+            }
+            SendFrameTo(new Peer { Address = relay.Host, Port = relay.Port }, headerJson, body);
+        }
+
+        /// <summary>供 HTTP 网关把中转帧注入同一套入站处理（去重 / 解密 / 落库 / 分发）。</summary>
+        internal void FeedRelayFrame(string headerJson, byte[] body, string source)
+        {
+            OnFrameReceived(headerJson, body, "", true, source ?? ChanLink.Relay);
         }
 
         private void SendFrameTo(Peer peer, string headerJson, byte[] body)
@@ -7986,7 +8105,6 @@ namespace AhoChatA
                 // 没有任何可用私网网卡（即无 Wi-Fi 局域网）时，自动拉起离线链路恢复通信：
                 //   · 蓝牙 BLE（bitchat）——低功耗、可长期待机发现；
                 //   · WLAN Direct（Wi-Fi P2P）——持久组 + 动态选主 + 自动连接；
-                //   · Wi-Fi Aware（NAN）——无 GO 的真对等发现/直连（设备支持时）。
                 // 全程无需用户操作（默认 fullChannel=true；可在菜单关闭）。
                 if (started && fullChannel)
                 {
@@ -7997,7 +8115,6 @@ namespace AhoChatA
                         if (!BitchatEnabled) EnableBitchat();
                         if (!P2pEnabled) EnableP2p();
                         if (p2p != null) p2p.AutoConnect = true;
-                        EnableWifiAware();
                     }
                     else
                     {
@@ -9359,6 +9476,9 @@ namespace AhoChatA
         /// <summary>供 LocListener 回调定位到当前 Bridge 实例（单例）。</summary>
         private static MchatBridge BridgeInstance;
 
+        /// <summary>本机定位诊断文案（供原生雷达页直接展示失败原因，WebView 的 locationError 事件它收不到）。</summary>
+        private volatile string _locDiag = "";
+
         private class LocPoint
         {
             public double Lat, Lon, Alt;
@@ -9381,6 +9501,7 @@ namespace AhoChatA
         {
             if (locSharing) { EmitSelfLocation(); return; }
             locSharing = true;
+            _locDiag = L10n.T("正在等待定位信号…");
             try
             {
                 locMgr = (LocationManager)context.GetSystemService(Context.LocationService);
@@ -9396,7 +9517,20 @@ namespace AhoChatA
                     // 精度修复 1：向「所有已启用的定位源」注册更新（gps / network / fused / passive），
                     // 不再只认 "gps"/"network" 两个字面量——部分 ROM 的融合定位 provider 名不同。
                     // 具体接受哪一帧由 OnLocationFix 的精度闸门决定（见 ShouldAccept）。
-                    foreach (var provider in SafeProviders())
+                    var providers = SafeProviders();
+                    Android.Util.Log.Info("Mchat", "[Loc] 注册定位源: " + string.Join(",", providers));
+
+                    // 系统定位总开关关闭时，注册了也不会有任何回调。只记诊断，不提前 return：
+                    // 部分 ROM 的 IsProviderEnabled 判断不准，仍要让后面的注册流程跑完。
+                    try
+                    {
+                        bool gpsOn = locMgr.IsProviderEnabled(LocationManager.GpsProvider);
+                        bool netOn = locMgr.IsProviderEnabled(LocationManager.NetworkProvider);
+                        if (!gpsOn && !netOn) _locDiag = L10n.T("系统定位开关未开启，请打开定位");
+                    }
+                    catch { }
+
+                    foreach (var provider in providers)
                     {
                         try
                         {
@@ -9410,17 +9544,33 @@ namespace AhoChatA
                             // 不带 Looper 的重载在后台线程会抛 "Can't create handler inside thread..."。
                             locMgr.RequestLocationUpdates(provider, minTime, minDist, locListener, Looper.MainLooper);
                         }
-                        catch { }
+                        catch (System.Exception ex)
+                        {
+                            Android.Util.Log.Warn("Mchat", "[Loc] 注册定位源 " + provider + " 失败: " + ex.Message);
+                        }
                     }
 
-                    // 精度修复 2：暖启动只用 60 秒内的新鲜定位，避免把几小时前的
-                    // 陈旧 last-known 当成当前位置显示（表现为「定位漂移」）。
+                    // 暖启动先用 60 秒内的新鲜定位；没有时退回最近一次已知位置，
+                    // 避免部分设备（室内无 GPS / 网络定位不可用）页面一直空白、连个大概位置都看不到。
                     var last = BestLastKnownLocation();
-                    if (last != null) UpdateSelfLocation(last);
-                    else Emit("locationError", new { message = L10n.T("正在等待卫星定位…") });
+                    if (last != null)
+                    {
+                        UpdateSelfLocation(last);
+                        if (!IsFresh(last, 60000))
+                        {
+                            _locDiag = L10n.T("显示上次已知位置，正在等待新的定位…");
+                            Emit("locationError", new { message = _locDiag });
+                        }
+                        else _locDiag = "";
+                    }
+                    else
+                    {
+                        Emit("locationError", new { message = L10n.T("正在等待卫星定位…") });
+                    }
                 }
                 else if (!granted)
                 {
+                    _locDiag = L10n.T("未授权定位权限，请在系统设置中允许");
                     Emit("locationError", new { message = L10n.T("未授权定位权限") });
                 }
 
@@ -9485,8 +9635,29 @@ namespace AhoChatA
         private List<string> SafeProviders()
         {
             var list = new List<string>();
-            try { foreach (var p in locMgr.GetProviders(true) ?? new List<string>()) if (!string.IsNullOrEmpty(p)) list.Add(p); }
+            try
+            {
+                foreach (var p in locMgr.GetProviders(true) ?? new List<string>())
+                    if (!string.IsNullOrEmpty(p) && !list.Contains(p)) list.Add(p);
+            }
             catch { }
+
+            // 部分 ROM（尤其国产定制系统）的 GetProviders(true) 只返回 passive，
+            // 而 passive 自己不产生位置，等于注册了个寂寞。这里显式补上系统开关已开的
+            // gps / network，确保真正有定位能力的源一定被注册。
+            try
+            {
+                if (locMgr.IsProviderEnabled(LocationManager.GpsProvider) && !list.Contains(LocationManager.GpsProvider))
+                    list.Add(LocationManager.GpsProvider);
+            }
+            catch { }
+            try
+            {
+                if (locMgr.IsProviderEnabled(LocationManager.NetworkProvider) && !list.Contains(LocationManager.NetworkProvider))
+                    list.Add(LocationManager.NetworkProvider);
+            }
+            catch { }
+
             if (list.Count == 0)
             {
                 try { list.Add(LocationManager.GpsProvider); } catch { }
@@ -9498,16 +9669,25 @@ namespace AhoChatA
         /// <summary>在各定位源的 last-known 中挑「最新鲜且最准」的一帧。</summary>
         private Location BestLastKnownLocation()
         {
-            Location best = null;
+            Location fresh = null, stale = null;
             foreach (var p in SafeProviders())
             {
                 Location l = null;
                 try { l = locMgr.GetLastKnownLocation(p); } catch { }
                 if (l == null) continue;
-                if (!IsFresh(l, 60000)) continue;   // 超过 1 分钟的陈旧定位不用
-                if (best == null || IsBetter(l, best)) best = l;
+                try { if (l.IsFromMockProvider) continue; } catch { }
+                if (IsFresh(l, 60000))
+                {
+                    if (fresh == null || IsBetter(l, fresh)) fresh = l;
+                }
+                else if (AgeMs(l) < 24L * 3600 * 1000)
+                {
+                    // 24 小时内的旧点留作兜底：室内无 GPS 的设备至少能看到上次位置，
+                    // 而不是雷达页一片空白。新鲜点始终优先。
+                    if (stale == null || IsBetter(l, stale)) stale = l;
+                }
             }
-            return best;
+            return fresh ?? stale;
         }
 
         /// <summary>定位是否足够新鲜（优先按 elapsed realtime 判断，回退按墙上时钟）。</summary>
@@ -9564,10 +9744,14 @@ namespace AhoChatA
         ///   2) GPS 定位战胜 network 定位 → 接受；
         ///   3) network 定位不覆盖 30 秒内的 GPS 定位；
         ///   4) 精度相近时，仅当旧定位放置超过 8 秒才刷新（消除同精度抖动）；
-        ///   5) 精度差于 500 米的定位直接拒绝。
+        ///   5) 精度差于 3000 米的定位直接拒绝（原为 500 米，会把只有基站定位的
+        ///      设备全部拒之门外——这类设备精度动辄几百到上千米，总比没有强）。
         /// </summary>
         private bool ShouldAccept(Location loc)
         {
+            if (loc == null) return false;
+            // 虚拟/测试位置不能当成真实定位显示，否则调试残留或作弊工具会污染雷达图
+            try { if (loc.IsFromMockProvider) return false; } catch { }
             Location cur;
             lock (locLock) { cur = lastAcceptedLoc; }
             if (cur == null) return true;
@@ -9576,7 +9760,7 @@ namespace AhoChatA
             bool newGps = IsGps(loc), curGps = IsGps(cur);
             long curAgeMs = AgeMs(cur);
 
-            if (newAcc > 500f) return false;                              // 太粗，拒收
+            if (newAcc > 3000f) return false;                             // 太粗，拒收
             if (newAcc < curAcc * 0.6f) return true;                      // 明显更优
             if (newGps && !curGps && newAcc < 200f) return true;          // GPS 战胜网络定位
             if (!newGps && curGps && curAgeMs < 30000) return false;      // 网络定位不覆盖新鲜 GPS
@@ -9686,7 +9870,8 @@ namespace AhoChatA
                         ["self"] = self,
                         ["peers"] = list,
                         ["bearing"] = currentBearing,
-                        ["now"] = now
+                        ["now"] = now,
+                        ["diag"] = _locDiag ?? ""
                     });
                 }
             }
@@ -10295,11 +10480,15 @@ namespace AhoChatA
             public bool ViaRelay;
         }
 
-        /// <summary>静态中转站端点：IPv4 / IPv6 / 域名 + 自定义端口。</summary>
+        /// <summary>
+        /// 静态中转站端点。Url 为空时表示传统 TCP（IPv4 / IPv6 / 域名 + 自定义端口）；
+        /// 非空时为 http(s) 地址，走 HTTP/HTTPS 网关（WebSocket 优先，长轮询兜底）。
+        /// </summary>
         public class RelayEndpoint
         {
             public string Host { get; set; }
             public int Port { get; set; }
+            public string Url { get; set; }
         }
     }
 }

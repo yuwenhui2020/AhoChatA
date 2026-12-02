@@ -47,6 +47,34 @@ namespace AhoChatA
         private const int NotificationId = 2011;
 
         private PowerManager.WakeLock _wl;
+        private static readonly object _operationLock = new object();
+        private static volatile ScreenCastService _captureOwner;
+        private int _ownedSession = -1;
+
+        internal static void CaptureStopped(int sessionId)
+        {
+            // 等启动线程交接 owner/session 后再核验；不能在 Server.Stop 的锁内同步等 operationLock。
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_operationLock)
+                {
+                    var owner = _captureOwner;
+                    if (owner == null || owner._ownedSession != sessionId
+                        || Interlocked.CompareExchange(ref owner._startState, 3, 2) != 2) return;
+                    Interlocked.Exchange(ref owner._stopRequested, 1);
+                    new Handler(Looper.MainLooper).Post(() =>
+                    {
+                        if (!ReferenceEquals(_captureOwner, owner)
+                            || owner._ownedSession != sessionId) return;
+                        owner.ReleaseWakeLock();
+                        try { owner.StopSelf(); } catch { }
+                    });
+                }
+            });
+        }
+        private int _startState; // 0=idle, 1=starting, 2=started, 3=ending
+        private int _stopRequested;
+        private int _stopQueued;
 
         /// <summary>
         /// 一次性授权 token 的进程内备份。
@@ -98,25 +126,42 @@ namespace AhoChatA
         {
             if (intent != null && intent.Action == ActionStop)
             {
-                try { IpCameraServer.Instance.Stop(); } catch { }
+                Interlocked.Exchange(ref _stopRequested, 1);
                 ClearPendingAuth();
-                StopSelf();
+                StopScreenShareAsync();
+                StopSelf(startId);
                 return StartCommandResult.NotSticky;
             }
 
-            // 【为什么 · 先 FGS 再拿投影 + 时序校验】Android 10+ 要求 GetMediaProjection 前
-            // 进程里已有一个 foregroundServiceType=mediaProjection 的前台服务；旧代码
-            // StartForeground 失败被静默 catch 降级后仍继续 StartScreen，结果只会拿到一句
-            // 模糊的「授权无效」。这里必须确认 StartForeground 真成功，否则不消耗 token。
+            if (intent == null) { ClearPendingAuth(); StopSelf(startId); return StartCommandResult.NotSticky; }
+            int previous = Interlocked.CompareExchange(ref _startState, 1, 0);
+            if (previous != 0)
+            {
+                if (previous == 2 && !IpCameraServer.Instance.IsRunning
+                    && Interlocked.CompareExchange(ref _startState, 1, 2) == 2)
+                    Interlocked.Exchange(ref _stopRequested, 0);
+                else
+                {
+                    ClearPendingAuth();
+                    bool alreadySharing = previous == 2 && IpCameraServer.Instance.IsRunning
+                        && IpCameraServer.Instance.Source == ShareSource.Screen;
+                    Report(alreadySharing, alreadySharing ? null : L10n.T("共享正在启停，请稍后重新授权"));
+                    Log.Warn("ScreenCast", "忽略重复启动请求，避免重复消费 MediaProjection 授权");
+                    return StartCommandResult.NotSticky;
+                }
+            }
+            _ownedSession = -1;
+
+            // Android 10+ 必须先进入 mediaProjection 前台服务，再消费系统授权 token。
             if (!StartForegroundCompat())
             {
-                Log.Error("ScreenCast", "前台服务(StartForeground)失败，未消耗授权 token；可重试或重新授权");
+                Interlocked.Exchange(ref _startState, 3);
+                ClearPendingAuth();
+                Log.Error("ScreenCast", "前台服务(StartForeground)失败，授权已丢弃；请重新授权");
                 Report(false, L10n.T("前台服务启动失败（需 mediaProjection 前台服务权限），请重新点开始共享授权"));
-                StopSelf();
+                StopSelf(startId);
                 return StartCommandResult.NotSticky;
             }
-
-            if (intent == null) { StopSelf(); return StartCommandResult.NotSticky; }
 
             int rc = intent.GetIntExtra(ExtraResultCode, 0);
             Intent data = null;
@@ -141,43 +186,87 @@ namespace AhoChatA
                     Log.Warn("ScreenCast", "用备份授权结果重试启动（token 未被消费）");
                 }
             }
-            else
-            {
-                // 正确保存：把本次授权结果备份，供 FGS 失败前/Service 重建时的可重试路径使用。
-                SetPendingAuth(rc, data, shortSide, fps, br);
-            }
 
             if (data == null || rc != (int)Result.Ok)
             {
+                Interlocked.Exchange(ref _startState, 3);
                 Log.Error("ScreenCast", "屏幕录制授权无效 rc=" + rc + " data=" + (data != null));
                 Report(false, L10n.T("没有有效的屏幕录制授权（授权 token 一次性），请重新点开始共享授权"));
-                StopSelf();
+                StopSelf(startId);
                 return StartCommandResult.NotSticky;
             }
 
+            // FGS 已成功，启动请求现在交给唯一的工作线程；备份不再可复用。
+            ClearPendingAuth();
             AcquireWakeLock();
 
             new Thread(() =>
             {
                 bool ok = false;
                 string msg = null;
-                try
+                int sessionId = -1;
+                var srv = IpCameraServer.Instance;
+                lock (_operationLock)
                 {
-                    // token 一旦被 GetMediaProjection 消费即作废，成功/失败后都不再复用。
-                    ClearPendingAuth();
-                    ok = IpCameraServer.Instance.StartScreen(this, rc, data, shortSide, fps, br);
-                    if (!ok) msg = IpCameraServer.Instance.LastError;
-                }
-                catch (Exception ex)
-                {
-                    // 异常不再全吞：写明确日志，让上层知道是可重试/需重新授权。
-                    msg = L10n.T("启动屏幕共享异常：") + ex.GetType().Name + " - " + ex.Message;
-                    Log.Error("ScreenCast", msg);
+                    if (Interlocked.CompareExchange(ref _stopRequested, 0, 0) != 0)
+                    {
+                        msg = L10n.T("屏幕共享启动已取消");
+                    }
+                    else
+                    {
+                        try
+                        {
+                            if (_captureOwner != null && _captureOwner != this)
+                                _captureOwner.StopScreenShareCore();
+                            _captureOwner = this;
+                            var ctx = ApplicationContext ?? this;
+                            ok = srv.StartScreen(ctx, rc, data, shortSide, fps, br);
+                            if (ok) _ownedSession = sessionId = srv.SessionId;
+                            else msg = srv.LastError;
+                        }
+                        catch (Exception ex)
+                        {
+                            msg = L10n.T("启动屏幕共享异常：") + ex.GetType().Name + " - " + ex.Message;
+                            Log.Error("ScreenCast", msg);
+                        }
+                    }
+
+                    // 停止请求可能在 StartScreen 正在申请/创建资源时到达；等它返回后再收尾，
+                    // 确保服务销毁后不会留下仍在运行的 MediaProjection 管线。
+                    if (Interlocked.CompareExchange(ref _stopRequested, 0, 0) != 0)
+                    {
+                        ok = false;
+                        msg = L10n.T("屏幕共享已停止");
+                    }
+                    else if (ok && (!srv.IsRunning || srv.Source != ShareSource.Screen
+                        || srv.SessionId != sessionId))
+                    {
+                        ok = false;
+                        msg = srv.LastError ?? L10n.T("屏幕共享已停止");
+                    }
+                    if (!ok) StopScreenShareCore();
+                    Interlocked.Exchange(ref _startState, ok ? 2 : 3);
                 }
 
-                if (!ok) Log.Error("ScreenCast", "屏幕共享启动失败：" + (msg ?? "未知原因") + "（token 已消耗，需重新授权后重试）");
-                Report(ok, msg);
-                if (!ok) { try { StopSelf(); } catch { } }
+                bool active = ok && Volatile.Read(ref _stopRequested) == 0
+                    && Volatile.Read(ref _startState) == 2
+                    && ReferenceEquals(_captureOwner, this) && _ownedSession == sessionId
+                    && srv.IsRunning && srv.Source == ShareSource.Screen && srv.SessionId == sessionId;
+                if (!active)
+                {
+                    msg = msg ?? L10n.T("屏幕共享已停止");
+                    if (ok) CaptureStopped(sessionId);
+                    Log.Error("ScreenCast", "屏幕共享启动失败：" + msg + "（已消耗的授权需重新申请）");
+                }
+                Report(active, msg);
+                if (!ok)
+                {
+                    ReleaseWakeLock();
+                    if (Interlocked.CompareExchange(ref _stopRequested, 0, 0) == 0)
+                    {
+                        try { StopSelf(); } catch { }
+                    }
+                }
             })
             { IsBackground = true, Name = "screen-start" }.Start();
 
@@ -186,13 +275,9 @@ namespace AhoChatA
 
         public override void OnDestroy()
         {
-            ClearPendingAuth();
-            try
-            {
-                var srv = IpCameraServer.Instance;
-                if (srv.IsRunning && srv.Source == ShareSource.Screen) srv.Stop();
-            }
-            catch { }
+            Interlocked.Exchange(ref _stopRequested, 1);
+            Interlocked.Exchange(ref _startState, 3);
+            StopScreenShareAsync();
             ReleaseWakeLock();
             try
             {
@@ -201,6 +286,29 @@ namespace AhoChatA
             }
             catch { }
             base.OnDestroy();
+        }
+
+        private void StopScreenShareAsync()
+        {
+            if (Interlocked.Exchange(ref _stopQueued, 1) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_operationLock) StopScreenShareCore();
+            });
+        }
+
+        // 仅在 _operationLock 下调用；所有服务实例共用该锁，旧实例的清理不会越过新启动。
+        private void StopScreenShareCore()
+        {
+            if (_captureOwner != this) return;
+            try
+            {
+                var srv = IpCameraServer.Instance;
+                if (srv.IsRunning && srv.Source == ShareSource.Screen
+                    && (_ownedSession < 0 || srv.SessionId == _ownedSession)) srv.Stop();
+            }
+            catch (Exception ex) { Log.Warn("ScreenCast", "停止屏幕共享失败: " + ex.Message); }
+            finally { _captureOwner = null; }
         }
 
         private void Report(bool ok, string msg)

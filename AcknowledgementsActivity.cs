@@ -29,29 +29,29 @@ namespace AhoChatA
         // 用户名/项目名 + 在本程序中的用途 + 仓库地址
         private static readonly List<LibItem> Libs = new List<LibItem>
         {
-            new LibItem("gedoor/legado", L10n.T("阅读规则引擎与书源模型（阅读模块的底层，规则求值与书源数据模型忠实移植自此）"),
+            new LibItem("gedoor/legado", L10n.T("阅读规则与书源模型", "Reading rules and book sources"),
                 "https://github.com/gedoor/legado"),
-            new LibItem("iTsMe-Zen/Areada", L10n.T("电子书 / PDF 解析与连续页阅读（阅读模块的 PDF 引擎、EPUB/FB2/Markdown 解析转译自此）"),
+            new LibItem("iTsMe-Zen/Areada", L10n.T("电子书与 PDF 解析", "EPUB and PDF parsing"),
                 "https://github.com/iTsMe-Zen/Areada"),
-            new LibItem("Moriafly/SaltPlayerSource", L10n.T("本地音乐播放器交互与界面参考（音乐播放页、歌词与专辑封面展示）"),
+            new LibItem("Moriafly/SaltPlayerSource", L10n.T("音乐播放器界面参考", "Music player UI"),
                 "https://github.com/Moriafly/SaltPlayerSource"),
-            new LibItem("jellyfin/jellyfin-android", L10n.T("视频播放器控制层与手势参考（播放页、进度条、双指缩放与横滑 seek）"),
+            new LibItem("jellyfin/jellyfin-android", L10n.T("视频播放器控制参考", "Video player controls"),
                 "https://github.com/jellyfin/jellyfin-android"),
-            new LibItem("jellyfin/jellyfin-web", L10n.T("影音库网页端数据流参考（网页影音库的分区导航与 nowPlayingBar）"),
+            new LibItem("jellyfin/jellyfin-web", L10n.T("影音网页端参考", "Media web UI"),
                 "https://github.com/jellyfin/jellyfin-web"),
-            new LibItem("zzzprojects/html-agility-pack", L10n.T("HTML 解析（阅读规则中的网页内容提取与网页抓取）"),
+            new LibItem("zzzprojects/html-agility-pack", L10n.T("HTML 解析", "HTML parsing"),
                 "https://github.com/zzzprojects/html-agility-pack"),
-            new LibItem("atifaziz/Fizzler", L10n.T("CSS 选择器（阅读规则里的元素定位）"),
+            new LibItem("atifaziz/Fizzler", L10n.T("CSS 选择器", "CSS selectors"),
                 "https://github.com/atifaziz/Fizzler"),
-            new LibItem("sebastienros/jint", L10n.T("JavaScript 引擎（书源规则里的 JS 求值）"),
+            new LibItem("sebastienros/jint", L10n.T("JavaScript 求值", "JavaScript evaluation"),
                 "https://github.com/sebastienros/jint"),
-            new LibItem("qaul/qaul.net", L10n.T("去中心化网状网络通信参考（qaul 链路、Noise 握手与 floodsub）"),
+            new LibItem("qaul/qaul.net", L10n.T("去中心化网络通信", "Decentralized networking"),
                 "https://github.com/qaul/qaul.net"),
-            new LibItem("jackjackbits/bitchat", L10n.T("蓝牙网状传输参考（离线自组网、蓝牙发现与多跳中继）"),
+            new LibItem("jackjackbits/bitchat", L10n.T("蓝牙网状传输", "Bluetooth mesh transport"),
                 "https://github.com/jackjackbits/bitchat"),
-            new LibItem("bcgit/bc-csharp", L10n.T("BouncyCastle C# 加密原语（TLS 1.3 / Noise 等密码学基础）"),
+            new LibItem("bcgit/bc-csharp", L10n.T("加密原语", "Crypto primitives"),
                 "https://github.com/bcgit/bc-csharp"),
-            new LibItem("dotnet/android", L10n.T("Xamarin.Android / .NET —— 本程序的运行与开发框架"),
+            new LibItem("dotnet/android", L10n.T("运行与开发框架", "Runtime and framework"),
                 "https://github.com/dotnet/android"),
         };
 
@@ -95,7 +95,7 @@ namespace AhoChatA
             // 说明
             var intro = new TextView(this)
             {
-                Text = L10n.T("本程序在开发过程中借鉴 / 使用了以下开源项目，谨此致谢。点击任一项可前往其 GitHub 仓库。"),
+                Text = L10n.T("致谢以下开源项目。点开可查看仓库。", "With thanks to these open source projects. Tap to open a repository."),
                 TextSize = IosStyle.CaptionSize
             };
             intro.SetTextColor(TextSub);

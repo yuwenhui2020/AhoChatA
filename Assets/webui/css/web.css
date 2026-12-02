@@ -179,6 +179,27 @@ body.kb-open .composer { padding-bottom: 0; }
 }
 [data-theme="dark"] .qaul-badge { background: rgba(255,255,255,.10); }
 
+/* 中转链路小标签：off 灰、longpoll 橙、websocket 绿 */
+.relay-badge {
+    flex: 0 0 auto;
+    max-width: 38%;
+    padding: 5px 10px;
+    border-radius: 12px;
+    background: rgba(127,127,127,.14);
+    color: var(--sub);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.relay-badge[data-mode="websocket"] { background: #e8f7ee; color: #0b8a48; }
+.relay-badge[data-mode="longpoll"] { background: #fff2df; color: #a8650b; }
+[data-theme="dark"] .relay-badge { background: rgba(255,255,255,.10); }
+[data-theme="dark"] .relay-badge[data-mode="websocket"] { background: rgba(31,191,107,.22); color: #6ee7a8; }
+[data-theme="dark"] .relay-badge[data-mode="longpoll"] { background: rgba(244,160,58,.22); color: #ffc074; }
+.lc-tools-hint { font-size: var(--text-sm); color: var(--sub); line-height: 1.5; margin: var(--space-2) 0 var(--space-1); }
+.lc-relay-remove { border: 0; background: transparent; color: var(--danger, #e5484d); font-size: var(--text-sm); cursor: pointer; padding: 0 var(--space-2); }
+
 .topbar-title { flex: 1 1 auto; min-width: 0; }.topbar-title .title { font-size: 17px; font-weight: 600; line-height: 1.2; white-space: nowrap; }
 .topbar-title .subtitle {
     font-size: 12px;
@@ -991,11 +1012,31 @@ body.kb-open .composer { padding-bottom: 0; }
 .lc-menu-item.cancel { color: var(--sub); margin-top: var(--space-1); }
 .lc-edited { color: var(--sub); font-size: var(--text-xs); }
 
-/* ===== 窄屏顶栏：菜单 / 主题 必须常驻，其余次要项让位，标题不竖排 ===== */
+/* ===== 窄屏顶栏：主操作与标题在第一行，导航入口整齐退到第二行 =====
+   原先 6 个链接 + 徽标固定宽度超过 360px 屏宽，标题会被挤成竖排甚至不可见。
+   这里让顶栏换行，把纯图标导航链接单独放到第二行，既保住全部入口又不溢出。 */
 @media (max-width: 520px) {
-    .topbar { gap: 6px; padding-left: 8px; padding-right: 8px; }
+    .topbar {
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        padding-left: var(--space-2);
+        padding-right: var(--space-2);
+    }
     .topbar .qaul-badge,
     .topbar #btnIdentity { display: none; }
+    .topbar-title {
+        flex: 1 1 120px;
+        min-width: 0;
+    }
     .topbar-title .title { font-size: 16px; }
     .topbar-title .subtitle { font-size: 11px; }
+    /* 第二行：导航链接等分整行，居中排列 */
+    .topbar .topbar-link {
+        flex: 1 1 0;
+        width: auto;
+        max-width: 52px;
+        height: 38px;
+        order: 2;
+    }
+    .topbar #guestTag { order: 2; }
 }

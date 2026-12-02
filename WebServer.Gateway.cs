@@ -45,7 +45,7 @@ namespace AhoChatA
         public static int ExternalPortActual { get { return _port; } }
 
         /* ---- HTTPS（7791）：WebCodecs 的 VideoDecoder 只在「安全上下文」下暴露 ---- */
-        private const int HttpsPort = 7791;
+        public const int HttpsPort = 7791;
         private static TcpListener _httpsListener;
         private static Thread _httpsThread;
         private static volatile bool _httpsRunning;
@@ -280,6 +280,29 @@ namespace AhoChatA
                 int qi = route.IndexOf('?');
                 if (qi >= 0) route = route.Substring(0, qi);
 
+                // HTTPS 上的中转端点（wss / https），同样可被标准反向代理转发。
+                if (PathIs(route, RelayHttpTransport.WsPath)
+                    || PathIs(route, RelayHttpTransport.PushPath)
+                    || PathIs(route, RelayHttpTransport.PullPath))
+                {
+                    var relayHead = Encoding.ASCII.GetString(head, 0, got);
+                    var relayPeer = ParseHead(relayHead, path).Q("peer") ?? "";
+                    if (PathIs(route, RelayHttpTransport.WsPath))
+                    {
+                        try { ssl.ReadTimeout = 0; } catch { }
+                        RelayHttpServer.HandleWebSocket(client, wrapped, relayHead, relayPeer);
+                        return;
+                    }
+                    var relayBody = RelayHttpTransport.ReadRequestBody(wrapped, RelayHttpTransport.MaxFrameBytes);
+                    if (PathIs(route, RelayHttpTransport.PushPath))
+                    {
+                        RelayHttpServer.HandlePush(client, wrapped, relayBody, relayPeer);
+                        return;
+                    }
+                    RelayHttpServer.HandlePull(client, wrapped, relayPeer);
+                    return;
+                }
+
                 if (OtpAuth.Enabled)
                 {
                     try
@@ -452,6 +475,33 @@ namespace AhoChatA
                 {
                     Log.Info("Mchat", "连接未收到请求行，已关闭（" + (IpOf(client) ?? "?") + "）");
                     try { client.Close(); } catch { }
+                    return;
+                }
+
+                // 中转站 HTTP 端点：标准 HTTP 流量，可被前置 HTTP 代理直接转发。
+                // 放在口令校验之前，保证 App 之间的数据中继不依赖网页登录态。
+                string relayRoute = (path ?? "/").ToLowerInvariant();
+                int relayQuery = relayRoute.IndexOf('?');
+                if (relayQuery >= 0) relayRoute = relayRoute.Substring(0, relayQuery);
+                if (PathIs(relayRoute, RelayHttpTransport.WsPath)
+                    || PathIs(relayRoute, RelayHttpTransport.PushPath)
+                    || PathIs(relayRoute, RelayHttpTransport.PullPath))
+                {
+                    var relayHead = PeekHead(client, 8192);
+                    var relayPeer = ParseHead(relayHead, path).Q("peer") ?? "";
+                    var netStream = client.GetStream();
+                    if (PathIs(relayRoute, RelayHttpTransport.WsPath))
+                    {
+                        RelayHttpServer.HandleWebSocket(client, netStream, relayHead, relayPeer);
+                        return;
+                    }
+                    var relayBody = RelayHttpTransport.ReadRequestBody(netStream, RelayHttpTransport.MaxFrameBytes);
+                    if (PathIs(relayRoute, RelayHttpTransport.PushPath))
+                    {
+                        RelayHttpServer.HandlePush(client, netStream, relayBody, relayPeer);
+                        return;
+                    }
+                    RelayHttpServer.HandlePull(client, netStream, relayPeer);
                     return;
                 }
 

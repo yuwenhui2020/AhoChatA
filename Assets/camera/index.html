@@ -177,11 +177,13 @@
 
   var infoCache = null;
   var wcMode = false;          // 是否走 WebCodecs 低延迟通道
-  var wcDec = null, wcReader = null;
+  var wcDec = null, wcReader = null, wcAbort = null;
+  var session = 0, aborter = null, wcFailed = false;
+  var streamInfo = null, lastInfoAt = 0, lastInfoRequestAt = 0, lastDrawAt = 0, lastPacketAt = 0;
+  var MAX_DECODE_QUEUE = 4;
   var seq = 0, lastIdx = -1, epoch = null;
   var kbps = 0, frameCount = 0, framesPerSec = 0;
   var lastT = -1, lastTAt = Date.now();
-  var lastRespAt = Date.now();  // 最近一次服务端正常应答：用于区分「画面静止」与「断线」
   var rebootCount = 0, lastBootAt = 0;
   var infoTimer = null, watchdog = null;
   var fatal = false;            // 致命错误：停止自动重连，等用户手动刷新
@@ -189,6 +191,16 @@
 
   /* ---------------- 小工具 ---------------- */
   function sleep(t) { return new Promise(function (r) { setTimeout(r, t); }); }
+  function current(id) { return alive && !fatal && id === session; }
+  function options(id) { return { cache: "no-store", signal: aborter && id === session ? aborter.signal : undefined }; }
+  function cancelReader(reader) {
+    try { if (reader) Promise.resolve(reader.cancel()).catch(function () { }); } catch (e) { }
+  }
+  function epochOf(value) {
+    if (value === null || value === undefined || value === "") return null;
+    var n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
   function setLive(on) { dot.className = on ? "dot live" : "dot"; }
   function setWait() { dot.className = "dot wait"; }
   function toast(t) {
@@ -240,11 +252,47 @@
   if (window.ResizeObserver) { try { new ResizeObserver(layout).observe(stage); } catch (e) { } }
 
   /* ---------------- 元数据 ---------------- */
-  function fetchInfo() {
-    return fetch(U("info"), { cache: "no-store" }).then(function (r) {
-      if (!r.ok) { var e = new Error("info " + r.status); e.status = r.status; throw e; }
-      return r.json();
-    }).catch(function () { return null; });
+  async function fetchInfo(id) {
+    var requestedAt = Date.now();
+    var controller = new AbortController(), signal = aborter.signal;
+    function abort() { controller.abort(); }
+    signal.addEventListener("abort", abort, { once: true });
+    var timer = setTimeout(abort, 4000);
+    try {
+      var r = await fetch(U("info"), { cache: "no-store", signal: controller.signal });
+      if (!r.ok) return null;
+      var j = await r.json();
+      if (!current(id) || !j || !j.width) return null;
+      lastInfoAt = Date.now();
+      lastInfoRequestAt = requestedAt;
+      return j;
+    } catch (e) { return null; }
+    finally { clearTimeout(timer); signal.removeEventListener("abort", abort); }
+  }
+
+  function changedInfo(j) {
+    if (!streamInfo) return false;
+    return (streamInfo.sessionId != null && j.sessionId != null && streamInfo.sessionId !== j.sessionId)
+      || (epoch !== null && epochOf(j.epoch) !== null && epoch !== epochOf(j.epoch))
+      || (streamInfo.width && j.width && streamInfo.width !== j.width)
+      || (streamInfo.height && j.height && streamInfo.height !== j.height)
+      || (streamInfo.codec && j.codec && streamInfo.codec !== j.codec);
+  }
+
+  function startInfoTimer(id) {
+    var pending = false;
+    infoTimer = setInterval(async function () {
+      if (!current(id) || pending) return;
+      pending = true;
+      var j = await fetchInfo(id);
+      pending = false;
+      if (!current(id) || !j) return;
+      var changed = changedInfo(j);
+      if (streamInfo && !changed) streamInfo = j;
+      infoCache = j;
+      applyInfo(j);
+      if (changed) requestReboot("视频参数已更新，正在重连…", id);
+    }, 5000);
   }
 
   function applyInfo(j) {
@@ -274,42 +322,45 @@
       el.addEventListener(name, h);
     });
   }
-  function waitReady() {
-    if (!sb || !sb.updating) return Promise.resolve();
-    return onceEvent(sb, "updateend", 3000);
+  function waitReady(buffer) {
+    if (!buffer || !buffer.updating) return Promise.resolve();
+    return onceEvent(buffer, "updateend", 3000);
   }
-  function updateEnd() { return onceEvent(sb, "updateend", 5000); }
+  function updateEnd(buffer) { return onceEvent(buffer, "updateend", 5000); }
 
   /* 清掉已播过的缓存：MSE 有配额，不清理播久了必然 QuotaExceeded → 掉线 */
-  async function freeSpace(aggressive) {
-    if (!sb) return;
-    await waitReady();
-    if (!sb || sb.updating) return;
+  async function freeSpace(aggressive, id) {
+    var buffer = sb;
+    if (!current(id) || !buffer) return;
+    await waitReady(buffer);
+    if (!current(id) || sb !== buffer || buffer.updating) return;
     var b = v.buffered;
     if (!b.length) return;
     var start = b.start(0), end = b.end(b.length - 1);
     var keep = aggressive ? 1.8 : 6.0;
     var cut = end - keep;
     if (cut <= start + 0.2) return;
-    try { sb.remove(start, cut); await updateEnd(); } catch (e) { return; }
+    try { buffer.remove(start, cut); await updateEnd(buffer); } catch (e) { return; }
+    if (!current(id) || sb !== buffer) return;
     if ((v.currentTime || 0) < cut) {
       try { v.currentTime = Math.max(cut, end - 0.2); } catch (e) { }
     }
   }
 
-  async function appendChunk(u8) {
+  async function appendChunk(u8, id) {
+    var buffer = sb;
     for (var i = 0; i < 10; i++) {
-      if (!alive || !sb) return false;
-      await waitReady();
-      if (!alive || !sb) return false;
-      if (sb.updating) { await sleep(40); continue; }
+      if (!current(id) || !buffer || sb !== buffer) return false;
+      await waitReady(buffer);
+      if (!current(id) || sb !== buffer) return false;
+      if (buffer.updating) { await sleep(40); continue; }
       try {
-        sb.appendBuffer(u8);
-        await updateEnd();
-        return true;
+        buffer.appendBuffer(u8);
+        await updateEnd(buffer);
+        return current(id) && sb === buffer;
       } catch (e) {
         var n = e && e.name;
-        if (n === "QuotaExceededError") { await freeSpace(true); continue; }
+        if (n === "QuotaExceededError") { await freeSpace(true, id); continue; }
         if (n === "InvalidStateError") { await sleep(60); continue; }
         return false;
       }
@@ -345,12 +396,21 @@
   }
 
   function teardown() {
+    session++;
+    if (infoTimer) clearInterval(infoTimer);
+    infoTimer = null;
+    if (aborter) aborter.abort();
+    aborter = null;
+    if (wcAbort) wcAbort.abort();
+    wcAbort = null;
     pumping = false;
     playing = false;
+    gateShown = false;
     wcMode = false;
+    streamInfo = null;
     try { if (wcDec) wcDec.close(); } catch (e) { }
     wcDec = null;
-    try { if (wcReader && wcReader.cancel) wcReader.cancel(); } catch (e) { }
+    cancelReader(wcReader);
     wcReader = null;
     try { cv.style.display = "none"; v.style.display = ""; } catch (e) { }
     try { if (sb && sb.abort) sb.abort(); } catch (e) { }
@@ -383,6 +443,7 @@
 
   /* 兜底通道：给不支持 MSE / WebCodecs 的浏览器（老 iOS 等）的说明 */
   function failChannels(detail) {
+    teardown();
     fatal = true;
     pumping = false;
     setLive(false);
@@ -411,17 +472,18 @@
   }
 
   /* ---------------- 启动 / 重连 ---------------- */
-  function requestReboot(reason) {
-    if (!alive || fatal) return;
-    pumping = false;
+  function requestReboot(reason, id, fallback) {
+    if (!alive || fatal || (id !== undefined && !current(id))) return;
+    if (fallback) wcFailed = true;
     rebootCount++;
     if (rebootCount > 20) {
+      teardown();
       fatal = true;
       statEl.textContent = "已停止重试";
       showMsg("连接不稳定，已停止自动重试",
-        "请先确认手机端「共享摄像头/屏幕」仍在运行（App 需留在前台），然后点下面的按钮重试。",
+        "请确认手机端「共享摄像头 / 屏幕」仍在运行、共享通知仍在显示，且网络可达，然后点下面的按钮重试。",
         [
-          { text: "重新连接", onClick: function () { rebootCount = 0; fatal = false; boot("正在重新连接…"); } },
+          { text: "重新连接", onClick: doReload },
           { text: "MPEG-TS 地址", onClick: function () { openExternal(U("live.ts")); } }
         ]);
       return;
@@ -450,147 +512,178 @@
     return "";
   }
 
-  async function tryWC() {
-    if (MODE === "mse") return false;
-    if (!window.VideoDecoder || !window.EncodedVideoChunk || !window.ReadableStream) return false;
+  async function tryWC(id) {
+    if (MODE === "mse" || wcFailed || wcWhy()) return false;
 
-    var resp;
-    try { resp = await fetch(U("frames"), { cache: "no-store" }); }
-    catch (e) { return false; }
-    if (!resp.ok || !resp.body) return false;
-
-    wcReader = resp.body.getReader();
+    var controller = new AbortController(), signal = aborter.signal;
+    var reader = null, decoder = null, started = false, failed = false;
+    function abort() { controller.abort(); }
+    signal.addEventListener("abort", abort, { once: true });
+    wcAbort = controller;
+    var timer = setTimeout(abort, 5000);
     var buf = new Uint8Array(0);
     function cat(a, b) { var r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; }
-
     async function readMore() {
-      var r = await wcReader.read();
-      if (r.done) return false;
+      var r = await reader.read();
+      if (!current(id) || controller.signal.aborted || r.done) return false;
       buf = cat(buf, r.value);
       return true;
     }
-    async function ensure(n) { while (buf.length < n) { if (!(await readMore())) return false; } return true; }
+    async function ensure(n) {
+      while (current(id) && buf.length < n) { if (!(await readMore())) return false; }
+      return current(id) && buf.length >= n;
+    }
     async function readLine() {
-      while (true) {
+      while (current(id)) {
         for (var i = 0; i < buf.length; i++) {
           if (buf[i] === 10) {
+            if (i > 65536) throw new Error("frame init too large");
             var line = new TextDecoder().decode(buf.subarray(0, i));
             buf = buf.slice(i + 1);
             return line;
           }
         }
+        if (buf.length > 65536) throw new Error("frame init too large");
         if (!(await readMore())) return null;
       }
+      return null;
     }
-
-    var line = null;
-    try { line = await readLine(); } catch (e) { return false; }
-    if (!line) return false;
-
-    var init;
-    try { init = JSON.parse(line); } catch (e) { return false; }
-    var sps = b64d(init.sps), pps = b64d(init.pps);
-    if (!sps || !pps || sps.length < 4) return false;
-
-    // 组装 avcC（VideoDecoder 的 description）
-    var desc = new Uint8Array(11 + sps.length + pps.length);
-    desc[0] = 1; desc[1] = sps[1]; desc[2] = sps[2]; desc[3] = sps[3];
-    desc[4] = 0xff; desc[5] = 0xe1;
-    desc[6] = (sps.length >> 8) & 0xff; desc[7] = sps.length & 0xff;
-    desc.set(sps, 8);
-    var o = 8 + sps.length;
-    desc[o] = 1;
-    desc[o + 1] = (pps.length >> 8) & 0xff;
-    desc[o + 2] = pps.length & 0xff;
-    desc.set(pps, o + 3);
-
-    var ctx = cv.getContext("2d", { alpha: false, desynchronized: true });
-
-    function draw(frame) {
-      try {
-        if (cv.width !== frame.displayWidth || cv.height !== frame.displayHeight) {
-          cv.width = frame.displayWidth || init.w;
-          cv.height = frame.displayHeight || init.h;
-          layout();
-        }
-        ctx.drawImage(frame, 0, 0, cv.width, cv.height);
-      } catch (e) { }
-      try { frame.close(); } catch (e) { }
-      frameCount++;
-      lastRespAt = Date.now();
-      if (!playing) { playing = true; hideMsg(); setLive(true); }
+    function active() { return current(id) && wcMode && wcDec === decoder; }
+    function decoderError() {
+      failed = true;
+      if (started && active()) requestReboot("解码异常，正在切换兼容模式…", id, true);
     }
 
     try {
-      wcDec = new VideoDecoder({
-        output: draw,
-        error: function () { /* 单帧错误不影响后续 */ }
+      var resp = await fetch(U("frames"), { cache: "no-store", signal: controller.signal });
+      if (!current(id) || !resp.ok || !resp.body) return false;
+      reader = resp.body.getReader();
+      wcReader = reader;
+      var line = await readLine();
+      if (!line || !current(id)) return false;
+      var init = JSON.parse(line);
+      var sps = b64d(init.sps), pps = b64d(init.pps);
+      if (!sps || !pps || sps.length < 4 || !pps.length || sps.length > 65535 || pps.length > 65535) return false;
+
+      // 每条新连接都用自己的 SPS/PPS 组装 avcC，绝不复用旧编码器参数。
+      var desc = new Uint8Array(11 + sps.length + pps.length);
+      desc[0] = 1; desc[1] = sps[1]; desc[2] = sps[2]; desc[3] = sps[3];
+      desc[4] = 0xff; desc[5] = 0xe1;
+      desc[6] = (sps.length >> 8) & 0xff; desc[7] = sps.length & 0xff;
+      desc.set(sps, 8);
+      var o = 8 + sps.length;
+      desc[o] = 1;
+      desc[o + 1] = (pps.length >> 8) & 0xff;
+      desc[o + 2] = pps.length & 0xff;
+      desc.set(pps, o + 3);
+      var config = { codec: init.codec || codec, description: desc, optimizeForLatency: true };
+      var ctx = cv.getContext("2d", { alpha: false, desynchronized: true });
+      if (!ctx) return false;
+      decoder = new VideoDecoder({
+        output: function (frame) {
+          try {
+            if (!active()) return;
+            var w = frame.displayWidth || init.w, h = frame.displayHeight || init.h;
+            if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; layout(); }
+            ctx.drawImage(frame, 0, 0, cv.width, cv.height);
+            frameCount++;
+            lastDrawAt = Date.now();
+            if (!playing) { playing = true; hideMsg(); setLive(true); }
+          } catch (e) { decoderError(); }
+          finally { try { frame.close(); } catch (e) { } }
+        },
+        error: decoderError
       });
-      wcDec.configure({ codec: init.codec || codec, description: desc, optimizeForLatency: true });
-    } catch (e) {
-      try { if (wcDec) wcDec.close(); } catch (e2) { }
-      wcDec = null;
-      return false;
-    }
+      decoder.configure(config);
+      if (failed || !current(id)) return false;
+      wcDec = decoder;
+      epoch = epochOf(init.epoch);
+      if (epoch === null) epoch = epochOf(resp.headers.get("X-Epoch"));
+      if (epoch === null && infoCache) epoch = epochOf(infoCache.epoch);
+      streamInfo = {
+        sessionId: init.sessionId != null ? init.sessionId : infoCache && infoCache.sessionId,
+        width: init.w, height: init.h, codec: config.codec
+      };
+      wcMode = true;
+      pumping = true;
+      started = true;
+      v.style.display = "none";
+      cv.style.display = "block";
+      if (init.w && init.h) { cv.width = init.w; cv.height = init.h; }
+      layout();
+      hideMsg();
+      setWait();
+      clearTimeout(timer);
 
-    wcMode = true;
-    pumping = true;
-    v.style.display = "none";
-    cv.style.display = "block";
-    if (init.w && init.h) { cv.width = init.w; cv.height = init.h; }
-    layout();
-    hideMsg();
-    setWait();
-
-    (async function pumpWC() {
-      var fails = 0;
-      while (alive && wcMode) {
+      (async function pumpWC() {
+        var needKey = true;
         try {
-          if (!(await ensure(9))) break;
-          var len = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
-          var key = buf[4] === 1;
-          var pts = ((buf[5] << 24) | (buf[6] << 16) | (buf[7] << 8) | buf[8]) >>> 0;
-          if (len <= 0 || len > 4 * 1024 * 1024) break;
-          if (!(await ensure(9 + len))) break;
-
-          var data = buf.slice(9, 9 + len);
-          buf = buf.slice(9 + len);
-
-          if (wcDec && wcDec.state === "configured") {
-            wcDec.decode(new EncodedVideoChunk({
-              type: key ? "key" : "delta",
-              timestamp: pts * 1000,
-              data: data
-            }));
+          while (active()) {
+            if (!(await ensure(9))) break;
+            var len = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
+            var key = buf[4] === 1;
+            var pts = ((buf[5] << 24) | (buf[6] << 16) | (buf[7] << 8) | buf[8]) >>> 0;
+            if (len <= 0 || len > 4 * 1024 * 1024) throw new Error("invalid frame length");
+            if (!(await ensure(9 + len)) || !active()) break;
+            var data = buf.slice(9, 9 + len);
+            buf = buf.slice(9 + len);
+            lastPacketAt = Date.now();
+            if (decoder.state !== "configured") throw new Error("decoder is not configured");
+            // 丢弃积压后必须从关键帧恢复，不能继续喂依赖已丢帧的 delta。
+            if (decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+              decoder.reset();
+              decoder.configure(config);
+              needKey = true;
+            }
+            if (needKey && !key) continue;
+            needKey = false;
+            decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: pts * 1000, data: data }));
           }
-          fails = 0;
+          if (active()) requestReboot("画面中断，正在重连…", id);
         } catch (e) {
-          if (++fails > 5) break;
-          await sleep(60);
-        }
+          if (active()) requestReboot("解码异常，正在切换兼容模式…", id, true);
+        } finally { cancelReader(reader); signal.removeEventListener("abort", abort); }
+      })();
+      return true;
+    } catch (e) { return false; }
+    finally {
+      clearTimeout(timer);
+      if (!started) {
+        controller.abort();
+        cancelReader(reader);
+        try { if (!reader && resp && resp.body) Promise.resolve(resp.body.cancel()).catch(function () { }); } catch (e) { }
+        try { if (decoder) decoder.close(); } catch (e) { }
+        if (wcReader === reader) wcReader = null;
+        if (wcAbort === controller) wcAbort = null;
+        signal.removeEventListener("abort", abort);
       }
-      if (alive && wcMode) requestReboot("画面中断，正在重连…");
-    })();
-
-    return true;
+    }
   }
 
   async function boot(reason) {
     if (!alive || fatal) return;
-    if (Date.now() - lastBootAt < 1500) await sleep(1000);
-    lastBootAt = Date.now();
-
     teardown();
+    var id = session;
+    aborter = new AbortController();
     setWait();
-    showMsg(reason || "正在连接…", "手机上请确认「共享摄像头 / 屏幕」已开启，且 App 留在前台。", null, true);
+    showMsg(reason || "正在连接…", "请确认手机端「共享摄像头 / 屏幕」已开启，系统共享通知仍在显示，并保持网络连接。", null, true);
+    if (Date.now() - lastBootAt < 1500) await sleep(1000);
+    if (!current(id)) return;
+    lastBootAt = lastDrawAt = lastPacketAt = Date.now();
+    lastInfoAt = 0;
+    frameCount = 0;
+    infoCache = null;
+    epoch = null;
 
-    var info = await fetchInfo();
-    if (!alive) return;
+    var info = await fetchInfo(id);
+    if (!current(id)) return;
     applyInfo(info);
     infoCache = info;
-
-    /* 优先：WebCodecs 逐帧直推（低延迟）。成功就直接接管，失败再走 MSE。 */
-    try { if (await tryWC()) return; } catch (e) { }
+    // 两种播放通道都需要心跳与参数更新，不能放在 WC 成功返回之后。
+    startInfoTimer(id);
+    if (await tryWC(id)) return;
+    if (!current(id)) return;
+    pumping = true; // MSE 参数/请求挂起时也由首帧看门狗恢复。
 
     var C = mseCtor();
     if (!C) {
@@ -598,164 +691,137 @@
       return;
     }
 
-    // 先取 init 段（含 SPS/PPS），并以它自带的 X-Epoch 作为这一代的标识
+    // init 段的 X-Epoch 才是实际参数代次，不能沿用上一次 /info 的值。
     var initBuf = null, initEpoch = null, lastStatus = 0;
-    for (var i = 0; i < 40 && alive; i++) {
+    for (var i = 0; i < 40 && current(id); i++) {
       try {
-        var r = await fetch(U("mse/init.mp4"), { cache: "no-store" });
+        var r = await fetch(U("mse/init.mp4"), options(id));
+        if (!current(id)) return;
         if (r.ok) {
           var ab = await r.arrayBuffer();
+          if (!current(id)) return;
           if (ab.byteLength > 100) {
             initBuf = ab;
-            var eh = r.headers.get("X-Epoch");
-            initEpoch = (eh === null) ? null : parseInt(eh, 10);
+            initEpoch = epochOf(r.headers.get("X-Epoch"));
             break;
           }
         } else lastStatus = r.status;
       } catch (e) { }
+      if (!current(id)) return;
       await sleep(300);
     }
-    if (!alive) return;
+    if (!current(id)) return;
     if (!initBuf) {
+      teardown();
       fatal = true;
       statEl.textContent = "未就绪";
       showMsg(lastStatus === 404 ? "播放接口 404（地址不对）" : "暂时拿不到视频参数",
         lastStatus === 404
           ? "请用带斜杠的地址访问：\n" + location.origin + BASE + "\n当前地址：" + location.href
-          : "手机端可能还没吐出第一帧。请确认「共享摄像头 / 屏幕」已开始，App 留在前台，然后点重新连接。",
+          : "手机端可能还没输出第一帧。请确认「共享摄像头 / 屏幕」已开始、系统共享通知仍在显示，然后点重新连接。",
         [
-          { text: "重新连接", onClick: function () { fatal = false; rebootCount = 0; boot("正在重新连接…"); } },
+          { text: "重新连接", onClick: doReload },
           { text: "MPEG-TS 地址", onClick: function () { openExternal(U("live.ts")); } }
         ]);
       return;
     }
 
     epoch = initEpoch;
+    streamInfo = infoCache || {};
     seq = 0;
     lastIdx = -1;
-
     var mime = pickMime();
-    if (!mime) {
-      failChannels("浏览器不支持 H.264 的 MSE 解码。");
-      return;
-    }
+    if (!mime) { failChannels("浏览器不支持 H.264 的 MSE 解码。"); return; }
 
-    ms = new C();
-    /* ManagedMediaSource 需要在 video 上关掉远端播放 */
+    var source;
+    try { source = ms = new C(); }
+    catch (e) { failChannels("无法创建 MediaSource。"); return; }
     try { v.disableRemotePlayback = true; } catch (e) { }
-    objUrl = URL.createObjectURL(ms);
-    /* 监听必须先挂上再设 src：某些浏览器 sourceopen 会在 src 赋值后同步触发 */
-    var opened = new Promise(function (res) {
-      if (ms.readyState === "open") { res(); return; }
-      var done = false;
-      function go() { if (done) return; done = true; res(); }
-      try { ms.addEventListener("sourceopen", go, { once: true }); } catch (e) { done = true; res(); return; }
-      setTimeout(go, 4000);
-    });
+    objUrl = URL.createObjectURL(source);
+    // 先监听，再设 src，兼容同步触发 sourceopen 的实现。
+    var opened = onceEvent(source, "sourceopen", 4000);
     v.src = objUrl;
     try { v.load(); } catch (e) { }
-    await opened;
-    if (!alive || !ms) return;
-    if (ms.readyState !== "open") {
-      failChannels("MediaSource 迟迟没有就绪（readyState=" + ms.readyState + "）。");
+    if (source.readyState !== "open") await opened;
+    if (!current(id) || ms !== source) return;
+    if (source.readyState !== "open") {
+      failChannels("MediaSource 迟迟没有就绪（readyState=" + source.readyState + "）。");
       return;
     }
 
     var addErr = null;
-    try { sb = ms.addSourceBuffer(mime); } catch (e) { addErr = e; sb = null; }
+    try { sb = source.addSourceBuffer(mime); } catch (e) { addErr = e; sb = null; }
     if (!sb) {
       failChannels("无法创建 MSE 源缓冲" + (addErr ? "：" + (addErr.name || "") + " " + (addErr.message || "") : "")
         + "\n（尝试的 MIME：" + mime + "）");
       return;
     }
     try { sb.mode = "segments"; } catch (e) { }
+    var appended = await appendChunk(new Uint8Array(initBuf), id);
+    if (!current(id)) return;
+    if (!appended) { requestReboot("初始化片段追加失败，正在重连…", id); return; }
 
-    if (!(await appendChunk(new Uint8Array(initBuf)))) {
-      fatal = true;
-      showMsg("初始化片段追加失败", "请刷新页面重试。", [{ text: "刷新", onClick: function () { location.reload(); } }]);
-      return;
-    }
-
-    // 注意：这里绝不能 await play()。只有 init 段时还没数据，play() 的 Promise 要等真正出帧才
-    // resolve，一旦 await 就会把后面的 pump() 永远卡住。起播交给 pump() 攒够缓冲后再触发。
-    playing = false;
+    // 只有 init 时 play() 可能一直 pending，起播必须交给 pump()。
     pumping = true;
     showMsg("正在缓冲…", "首帧可能需要 1~2 秒。", null, true);
-    pump();
-
-    if (infoTimer) clearInterval(infoTimer);
-    infoTimer = setInterval(async function () {
-      if (!alive) return;
-      var j = await fetchInfo();
-      if (alive && j) applyInfo(j);
-    }, 5000);
+    pump(id);
   }
 
   /* ---------------- 分片拉取循环 ---------------- */
-  async function pump() {
+  async function pump(id) {
     var fails = 0, hardFail = 0;
-    while (alive && pumping) {
-      var resp;
+    while (current(id) && pumping && !wcMode) {
+      var resp, buf;
       try {
-        resp = await fetch(U("mse/seg?n=" + seq), { cache: "no-store" });
+        resp = await fetch(U("mse/seg?n=" + seq), options(id));
+        if (!current(id)) return;
+        if (!resp.ok) {
+          if (resp.status === 404 && ++hardFail > 3) { failChannels("分片接口 404（地址不对）。"); return; }
+          throw new Error("segment " + resp.status);
+        }
+        hardFail = 0;
+        var ep = epochOf(resp.headers.get("X-Epoch"));
+        if (ep !== null && epoch !== null && ep !== epoch) {
+          try { if (resp.body) Promise.resolve(resp.body.cancel()).catch(function () { }); } catch (e) { }
+          requestReboot("画质已自适应调整，重新连接…", id);
+          return;
+        }
+        if (ep !== null) epoch = ep;
+        buf = await resp.arrayBuffer();
       } catch (e) {
-        fails++; setWait();
+        if (!current(id)) return;
+        setWait();
+        if (++fails > 30) { requestReboot("服务端无响应，正在重连…", id); return; }
         await sleep(Math.min(1500, 250 * fails));
         continue;
       }
-      if (!alive || !pumping) return;
-
-      if (!resp.ok) {
-        fails++;
-        if (resp.status === 404 && ++hardFail > 3) { fatal = true; failChannels("分片接口 404（地址不对）。"); return; }
-        setWait();
-        if (fails > 30) { requestReboot("服务端无响应，正在重连…"); return; }
-        await sleep(400);
-        continue;
-      }
-      hardFail = 0;
-
-      // 服务端换了分辨率/码率档位 → 这一代流作废，重新初始化播放器
-      var eh = resp.headers.get("X-Epoch");
-      var ep = (eh === null) ? null : parseInt(eh, 10);
-      if (ep !== null && epoch !== null && ep !== epoch) {
-        try { if (resp.body && resp.body.cancel) resp.body.cancel(); } catch (e) { }
-        requestReboot("画质已自适应调整，重新连接…");
-        return;
-      }
-      if (ep !== null) epoch = ep;
-
+      if (!current(id)) return;
       var idx = parseInt(resp.headers.get("X-Seg-Index") || "-1", 10);
-      var buf = await resp.arrayBuffer();
-      if (!alive || !pumping) return;
-      lastRespAt = Date.now();   // 服务端有应答（哪怕没有新分片）→ 连接是活的
-
-      // 重复段 / 更旧的段：说明画面这段时间没有变化（屏幕共享静止），跳过而不判卡顿
       if (idx >= 0 && idx <= lastIdx) { await sleep(250); continue; }
-
       if (buf.byteLength > 0) {
+        lastPacketAt = Date.now();
         kbps = Math.round(buf.byteLength * 8 / 1000);
-        var ok = await appendChunk(new Uint8Array(buf));
+        var ok = await appendChunk(new Uint8Array(buf), id);
+        if (!current(id)) return;
         if (!ok) {
-          fails++;
           setWait();
           reportStall();
-          await freeSpace(true);
+          await freeSpace(true, id);
+          if (!current(id)) return;
+          if (++fails > 12) { requestReboot("播放缓冲异常，正在重连…", id); return; }
           await sleep(150);
-          if (fails > 12) { requestReboot("播放缓冲异常，正在重连…"); return; }
           continue;
         }
       }
-
       if (idx >= 0) { lastIdx = idx; seq = idx + 1; }
       fails = 0;
-
-      // ---- 缓冲管理：攒够 TARGET 秒再起播；之后维持在这条线上 ----
       var br = bufferedRange();
       if (!playing) {
-        if (br && br.end - br.start >= TARGET) {
+        // 静止屏幕可能只输出一个很短的可播分片，不能等后续画面变化凑满目标缓冲。
+        var startMinBuffer = infoCache && infoCache.source === "screen" ? 0 : TARGET;
+        if (br && br.end > br.start && br.end - br.start >= startMinBuffer) {
           try { v.currentTime = Math.max(br.start, br.end - TARGET); } catch (e) { }
-          try { v.play().catch(maybeGate); } catch (e) { maybeGate(); }
+          try { v.play().catch(function () { maybeGate(id); }); } catch (e) { maybeGate(id); }
           playing = true;
           hideMsg();
           lastT = -1;
@@ -766,30 +832,28 @@
         seekLive();
         if (v.paused) { try { v.play().catch(function () { }); } catch (e) { } }
       }
-
-      // 每 4 段清一次已播缓存，长期播放也不会撞配额
-      if (lastIdx >= 0 && lastIdx % 4 === 0) await freeSpace(false);
+      if (lastIdx >= 0 && lastIdx % 4 === 0) await freeSpace(false, id);
     }
   }
-
   /* 自动播放被浏览器拦下时，给一个大按钮让用户点一下（点完必播）。
      注意：play() 被「后来的一次 seek / 换源」打断也会 reject，那时画面其实已经在播，
      所以延迟一下再判断真实的 paused 状态，避免把遮罩盖在正常播出的画面上。 */
   var gateShown = false;
-  function maybeGate() {
+  function maybeGate(id) {
     setTimeout(function () {
-      if (!alive || wcMode) return;
+      if (!current(id) || wcMode) return;
       if (!v.paused && v.currentTime > 0) return;
-      showPlayGate();
+      showPlayGate(id);
     }, 500);
   }
-  function showPlayGate() {
-    if (!alive || wcMode) return;
+  function showPlayGate(id) {
+    if (!current(id) || wcMode) return;
     if (!v.paused) return;
     gateShown = true;
     showMsg("已就绪，点一下开始播放", "浏览器拦截了自动播放（无声视频也会被某些省电策略拦）。",
       [{
         text: "开始播放", onClick: function () {
+          if (!current(id)) return;
           gateShown = false;
           hideMsg();
           try { v.play().catch(function () { }); } catch (e) { }
@@ -798,7 +862,7 @@
   }
   v.addEventListener("playing", function () {
     gateShown = false;
-    if (!wcMode) { hideMsg(); setLive(true); }
+    if (alive && pumping && !wcMode) { hideMsg(); setLive(true); }
   });
 
   /* ---------------- 状态栏 ---------------- */
@@ -813,41 +877,60 @@
     } catch (e) { }
     if (pumping && playing) {
       // 屏幕共享时画面可能长时间完全静止（没有新帧），这与"卡住"无关，如实标注即可
-      var still = (framesPerSec === 0 && Date.now() - lastRespAt < 12000);
+      var still = (framesPerSec === 0 && healthyStillScreen());
       if (wcMode) {
         statEl.textContent = (still ? "画面静止" : framesPerSec + " fps") + " · 直连";
       } else {
         statEl.textContent = (still ? "画面静止" : framesPerSec + " fps")
           + " · " + kbps + " kbps · 缓冲 " + lat.toFixed(1) + "s";
       }
-      if (framesPerSec >= Math.max(8, fpsHint * 0.5)) rebootCount = 0;  // 已经稳定，重置重连计数
+      if (framesPerSec >= Math.max(8, fpsHint * 0.5)
+        || (still && Date.now() - lastBootAt > 20000)) rebootCount = 0;
     } else if (pumping) {
       statEl.textContent = "缓冲中… " + kbps + " kbps";
     }
   }, 1000);
 
-  /* ---------------- 卡顿看门狗：4 秒没有任何进展就重建 ---------------- */
+  function healthyStillScreen() {
+    var now = Date.now();
+    if (!infoCache || infoCache.source !== "screen" || infoCache.hasFrame !== true
+      || now - lastInfoAt >= 12000) return false;
+    // 给网络抖动和 MSE 等待关键帧封片留出余量，不能仅凭 /info 心跳永久豁免媒体断流。
+    if (now - lastPacketAt <= 20000) return true;
+    var age = infoCache.lastFrameAgeMs;
+    // 旧协议没有帧龄时只能有限等待。用请求开始时间扣除帧龄，取最近出帧时间的
+    // 保守下界，避免 /info 响应的网络延迟被误算成服务端一直在出新帧。
+    return typeof age === "number" && Number.isFinite(age) && age >= 0
+      && lastInfoRequestAt - age <= lastPacketAt + 2000;
+  }
+
+  /* ---------------- 卡顿看门狗 ---------------- */
   watchdog = setInterval(function () {
     if (!alive || !pumping || fatal) return;
+    var now = Date.now();
     if (!playing) {
-      // 一直起不来：20 秒还没出画面就重连一次
-      if (Date.now() - lastBootAt > 20000) requestReboot("首帧超时，正在重连…");
+      if (now - lastBootAt > 20000) requestReboot("首帧超时，正在重连…", session, wcMode);
       return;
     }
     if (wcMode) {
-      // WebCodecs 直接按"多久没收到新帧"判断；静止画面同样不算断线
-      if (Date.now() - lastRespAt > 6000) { reportStall(); requestReboot("画面卡住，正在重连…"); }
+      if (now - lastDrawAt <= 6000) return;
+      // 有包却不再输出画面属于解码异常，不能让 /info 心跳掩盖黑屏。
+      if ((wcDec && wcDec.decodeQueueSize > 0) || (lastPacketAt > lastDrawAt && now - lastPacketAt < 6000)) {
+        requestReboot("解码无输出，正在切换兼容模式…", session, true);
+      } else if (!healthyStillScreen()) {
+        reportStall();
+        requestReboot("画面中断，正在重连…", session);
+      }
       return;
     }
+    if (v.error) { requestReboot("播放异常，正在重连…", session); return; }
     var t = v.currentTime || 0;
-    if (Math.abs(t - lastT) > 0.02) { lastT = t; lastTAt = Date.now(); return; }
-    if (Date.now() - lastTAt > 4000) {
-      // 服务端近 12 秒内还在正常应答 → 只是画面没有变化（屏幕共享静止），
-      // 不重连（否则会陷入"每 4 秒重建一次"的死循环），只把计时往后推。
-      if (Date.now() - lastRespAt < 12000) { lastTAt = Date.now(); return; }
-      lastTAt = Date.now();
+    if (Math.abs(t - lastT) > 0.02) { lastT = t; lastTAt = now; return; }
+    if (now - lastTAt > 4000) {
+      if (healthyStillScreen()) { lastTAt = now; return; }
+      lastTAt = now;
       reportStall();
-      requestReboot("画面卡住，正在重连…");
+      requestReboot("画面卡住，正在重连…", session);
     }
   }, 1000);
 
@@ -893,7 +976,7 @@
     } catch (e) { }
   });
   function doReload() {
-    rebootCount = 0; fatal = false;
+    rebootCount = 0; fatal = false; wcFailed = false;
     boot("正在重新连接…");
   }
   document.getElementById("bReload").addEventListener("click", doReload);
@@ -921,6 +1004,9 @@
   document.getElementById("lnkTs").href = U("live.ts");
   document.getElementById("lnkRaw").href = U("stream.h264");
   document.getElementById("lnkInfo").href = U("info");
+
+  window.addEventListener("pagehide", function () { alive = false; teardown(); });
+  window.addEventListener("pageshow", function (e) { if (e.persisted) { alive = true; boot(null); } });
 
   /* ---------------- 起飞 ---------------- */
   layout();

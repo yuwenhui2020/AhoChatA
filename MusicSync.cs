@@ -264,7 +264,9 @@ namespace AhoChatA
                         : PendingIntentFlags.UpdateCurrent);
                 var open = PendingIntent.GetActivity(ctx, nid,
                     new Intent(ctx, typeof(ChatActivity)).SetFlags(ActivityFlags.SingleTop),
-                    PendingIntentFlags.UpdateCurrent);
+                    Build.VERSION.SdkInt >= BuildVersionCodes.S
+                        ? PendingIntentFlags.Mutable | PendingIntentFlags.UpdateCurrent
+                        : PendingIntentFlags.UpdateCurrent);
                 var b = Build.VERSION.SdkInt >= BuildVersionCodes.O
                     ? new Notification.Builder(ctx, ChanId)
                     : new Notification.Builder(ctx);

@@ -16,6 +16,15 @@ namespace AhoChatA
         public const int Timescale = 90000;
         private const int TrackId = 1;
 
+        /// <summary>新分片必须从真实关键帧开始；强制截段/编码重启后的 P 帧不能冒充 IDR。</summary>
+        internal static bool TryAddSample(IList<byte[]> samples, byte[] data, bool isKey)
+        {
+            if (samples == null) throw new ArgumentNullException(nameof(samples));
+            if (data == null || data.Length == 0 || (samples.Count == 0 && !isKey)) return false;
+            samples.Add(data);
+            return true;
+        }
+
         /* ---------------- 基础工具 ---------------- */
 
         private static byte[] Ascii(string s) { return Encoding.ASCII.GetBytes(s); }
@@ -242,9 +251,26 @@ namespace AhoChatA
         {
             if (samples == null || samples.Count == 0) return null;
             if (sampleDuration <= 0) sampleDuration = 3000;
+            var durations = new uint[samples.Count];
+            for (int i = 0; i < durations.Length; i++) durations[i] = (uint)sampleDuration;
+            return BuildSegment(samples, durations, baseDecodeTime, sequenceNumber);
+        }
+
+        /// <summary>逐样本时长均为 Timescale tick；调用者保留 samples 的所有权。</summary>
+        public static byte[] BuildSegment(IList<byte[]> samples, IList<uint> sampleDurations, long baseDecodeTime, uint sequenceNumber)
+        {
+            if (samples == null || samples.Count == 0) return null;
+            if (sampleDurations == null) throw new ArgumentNullException(nameof(sampleDurations));
+            if (sampleDurations.Count != samples.Count) throw new ArgumentException("Sample duration count must match sample count.", nameof(sampleDurations));
+            if (baseDecodeTime < 0) throw new ArgumentOutOfRangeException(nameof(baseDecodeTime));
 
             int totalBytes = 0;
-            for (int i = 0; i < samples.Count; i++) totalBytes += samples[i].Length;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                if (samples[i] == null || samples[i].Length == 0) throw new ArgumentException("Samples must not be empty.", nameof(samples));
+                if (sampleDurations[i] == 0) throw new ArgumentOutOfRangeException(nameof(sampleDurations));
+                totalBytes = checked(totalBytes + samples[i].Length);
+            }
 
             byte[] mfhd = FullBox("mfhd", 0, 0, U32Bytes(sequenceNumber));
             byte[] tfhd = FullBox("tfhd", 0, 0x020000, U32Bytes(TrackId)); // default-base-is-moof
@@ -274,7 +300,7 @@ namespace AhoChatA
 
                 for (int i = 0; i < samples.Count; i++)
                 {
-                    U32(ms, (uint)sampleDuration);
+                    U32(ms, sampleDurations[i]);
                     U32(ms, (uint)samples[i].Length);
                     // 关键帧：depends_on=2, non_sync=0；普通帧：depends_on=1, non_sync=1
                     U32(ms, i == 0 ? 0x02000000u : 0x01010000u);
@@ -289,7 +315,7 @@ namespace AhoChatA
                 PatchU32(moof, (int)dataOffsetPos, (uint)(moofEnd + 8)); // mdat 头 8 字节
 
                 var mdatHeader = Cat(U32Bytes((uint)(totalBytes + 8)), Ascii("mdat"));
-                var outp = new byte[moof.Length + 8 + totalBytes];
+                var outp = new byte[checked(moof.Length + 8 + totalBytes)];
                 Buffer.BlockCopy(moof, 0, outp, 0, moof.Length);
                 Buffer.BlockCopy(mdatHeader, 0, outp, moof.Length, 8);
                 int o = moof.Length + 8;
@@ -308,6 +334,97 @@ namespace AhoChatA
             r[0] = (byte)(v >> 56); r[1] = (byte)(v >> 48); r[2] = (byte)(v >> 40); r[3] = (byte)(v >> 32);
             r[4] = (byte)(v >> 24); r[5] = (byte)(v >> 16); r[6] = (byte)(v >> 8); r[7] = (byte)v;
             return r;
+        }
+    }
+
+    /// <summary>
+    /// 单编码 epoch 的 fMP4 样本与 PTS 时间轴。只有真实关键帧能开段；flush 保留原点，Reset 才开始新 epoch。
+    /// MediaCodec 无 B 帧时 PTS 即解码顺序；时长由相邻归一化 PTS 相减，避免逐帧换算的舍入累积。
+    /// </summary>
+    internal sealed class Mp4SampleBuffer
+    {
+        private sealed class Sample
+        {
+            public readonly byte[] Data;
+            public readonly long DecodeTime;
+            public Sample(byte[] data, long decodeTime) { Data = data; DecodeTime = decodeTime; }
+        }
+
+        private readonly List<Sample> _samples = new List<Sample>();
+        private bool _hasOrigin;
+        private long _originPresentationTimeUs;
+        private long _nextDecodeTime;
+
+        public int Count { get { return _samples.Count; } }
+
+        private static uint NominalDuration(int defaultDuration)
+        {
+            return defaultDuration > 0 ? (uint)defaultDuration : 3000u;
+        }
+
+        private long DecodeTime(long presentationTimeUs)
+        {
+            // 先减原点再缩放；decimal 避免长时间运行或负 PTS 的 long 减法/乘法溢出。
+            return (long)(((decimal)presentationTimeUs - _originPresentationTimeUs) * Mp4Muxer.Timescale / 1000000m);
+        }
+
+        public bool TryAddSample(byte[] avcc, bool isKey, long presentationTimeUs, int defaultDuration)
+        {
+            if (avcc == null || avcc.Length == 0 || (_samples.Count == 0 && !isKey)) return false;
+
+            long decodeTime = _hasOrigin ? DecodeTime(presentationTimeUs) : 0;
+            if (_samples.Count != 0)
+            {
+                long previousTime = _samples[_samples.Count - 1].DecodeTime;
+                if (decodeTime <= previousTime) decodeTime = checked(previousTime + NominalDuration(defaultDuration));
+            }
+            else
+            {
+                // 强制 flush 已为末帧预留时长，之后即使 PTS 重复/倒退也不能与已发出的分片重叠。
+                decodeTime = Math.Max(decodeTime, _nextDecodeTime);
+            }
+
+            _samples.Add(new Sample(avcc, decodeTime));
+            if (!_hasOrigin)
+            {
+                _originPresentationTimeUs = presentationTimeUs;
+                _hasOrigin = true;
+            }
+            return true;
+        }
+
+        public byte[] BuildSegment(int defaultDuration, long? nextPresentationTimeUs, uint sequenceNumber)
+        {
+            if (_samples.Count == 0) return null;
+
+            var samples = new byte[_samples.Count][];
+            var durations = new uint[_samples.Count];
+            for (int i = 0; i < _samples.Count; i++)
+            {
+                samples[i] = _samples[i].Data;
+                long nextTime = i + 1 < _samples.Count ? _samples[i + 1].DecodeTime
+                    : nextPresentationTimeUs.HasValue ? DecodeTime(nextPresentationTimeUs.Value) : _samples[i].DecodeTime;
+                long delta = nextTime - _samples[i].DecodeTime;
+                durations[i] = delta > 0 ? checked((uint)delta) : NominalDuration(defaultDuration);
+            }
+
+            long nextDecodeTime = checked(_samples[_samples.Count - 1].DecodeTime + durations[durations.Length - 1]);
+            byte[] segment = Mp4Muxer.BuildSegment(samples, durations, _samples[0].DecodeTime, sequenceNumber);
+            if (segment != null)
+            {
+                // 只有成功封装才提交时间轴和清空 payload；失败时允许原样重试，不会错开 PTS 与样本。
+                _nextDecodeTime = nextDecodeTime;
+                _samples.Clear();
+            }
+            return segment;
+        }
+
+        public void Reset()
+        {
+            _samples.Clear();
+            _hasOrigin = false;
+            _originPresentationTimeUs = 0;
+            _nextDecodeTime = 0;
         }
     }
 }

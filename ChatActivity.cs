@@ -1189,6 +1189,12 @@ namespace AhoChatA
         /// </summary>
         private void StartCastToPc(string ip, string name)
         {
+            var sharing = IpCameraServer.Instance;
+            if (sharing.IsRunning && sharing.Source != ShareSource.Screen)
+            {
+                L10n.Toast(this, L10n.T("请先停止当前摄像头共享"), ToastLength.Long).Show();
+                return;
+            }
             _castTargetIp = ip;
             _castTargetName = name;
             try
@@ -1214,7 +1220,7 @@ namespace AhoChatA
             if (string.IsNullOrEmpty(ip)) return;
 
             int shortSide = 1080;          // 电脑屏幕大，给足清晰度
-            int fps = 30;
+            int fps = ScreenShareSettings.Instance(this).MaxFps;
             int br = 8_000_000;
             try
             {
@@ -1235,16 +1241,18 @@ namespace AhoChatA
                 return;
             }
 
-            // 等服务把 HTTP 端口开出来再通知电脑（端口要等绑定完才知道）
+            // 端口不等于采集成功：必须确认屏幕来源和真实首帧，不能邀请电脑观看旧摄像头/旧端口。
             new Thread(() =>
             {
                 try
                 {
                     int port = 0;
-                    for (int k = 0; k < 30; k++)
+                    for (int k = 0; k < 60; k++)
                     {
                         Thread.Sleep(300);
-                        try { port = IpCameraServer.Instance.UsedHttpPort; } catch { }
+                        var sharing = IpCameraServer.Instance;
+                        if (sharing.IsRunning && sharing.Source == ShareSource.Screen && sharing.HasFrame)
+                            port = sharing.UsedHttpPort;
                         if (port > 0) break;
                     }
                     if (port <= 0)
@@ -1759,7 +1767,7 @@ namespace AhoChatA
                             break;
                         case 2:
                             t = L10n.T("共享与服务");
-                            s = L10n.T("摄像头 / 屏幕 / 画笔 / 文件，一个端口全搞定");
+                            s = L10n.T("摄像头、屏幕、画笔和文件共用一个端口", "Camera, screen, drawing and files share one port");
                             break;
                         case 3:
                             t = L10n.T("我的");
@@ -1812,7 +1820,7 @@ namespace AhoChatA
             if (convs.Count == 0)
             {
                 card.AddView(BuildDivider());
-                card.AddView(BuildHintRow(L10n.T("还没有会话。\n让另一台设备也打开 AhoChat，它会自动出现在「设备」里。")));
+                card.AddView(BuildHintRow(L10n.T("还没有会话。另一台设备打开 AhoChat 后会出现在这里。", "No chats yet. Other devices appear here once they open AhoChat.")));
             }
 
             for (int i = 0; i < convs.Count; i++)
@@ -2187,7 +2195,7 @@ namespace AhoChatA
             {
                 var empty = new TextView(this);
                 empty.Text = currentConv == Convs.Room(Convs.DefaultRoom)
-                    ? L10n.T("这里还没有消息\n在下面输入框发第一条吧")
+                    ? L10n.T("还没有消息。在下面输入第一条。", "No messages yet. Type below to start.")
                     : L10n.T("还没有消息");
                 empty.TextSize = 13;
                 empty.SetTextColor(Color.ParseColor("#a6a6a6"));
@@ -3023,8 +3031,8 @@ namespace AhoChatA
         {
             L10n.Dialog(this)
                 .SetTitle(title)
-                .SetMessage(L10n.T("接入渠道已改为由「通信渠道设置」统一控制，不再按频道单独选择。\n\n") +
-                            L10n.T("本频道会自动使用 App 当前启用的所有渠道（qaul / WLAN Direct / 蓝牙 / 局域网）互联，各端消息自动互通。"))
+                .SetMessage(L10n.T("渠道由通信渠道设置统一控制。本频道会使用所有已开启的链路。",
+                                   "Channels are controlled in Channel Settings. This channel uses every enabled link."))
                 .SetPositiveButton(L10n.T("去设置"), (s, e) =>
                 {
                     try { StartActivity(new Intent(this, typeof(ChannelSettingsActivity))); } catch { }
@@ -3402,7 +3410,8 @@ namespace AhoChatA
                 if (IsFinishing || IsDestroyed) return;
                 L10n.Dialog(this)
                     .SetTitle(L10n.T("无 Wi-Fi 局域网"))
-                    .SetMessage(L10n.T("当前设备没有可用的 Wi-Fi 局域网，设备间无法通过局域网直接通信。\n\n是否开启「全渠道接入」？它将自动启用 WLAN Direct（Wi-Fi 直连）与蓝牙，让附近设备无需任何路由器即可自组网，恢复设备间的聊天与通话。"))
+                    .SetMessage(L10n.T("当前没有 Wi-Fi 局域网。开启全渠道接入后，附近设备可用 WLAN Direct 和蓝牙直连。是否开启？",
+                                       "No Wi-Fi network is available. All-channel mode enables WLAN Direct and Bluetooth for nearby devices. Turn it on?"))
                     .SetPositiveButton(L10n.T("开启全渠道接入"), (s, e) =>
                     {
                         try
@@ -3432,7 +3441,8 @@ namespace AhoChatA
                 {
                     L10n.Dialog(this)
                         .SetTitle(L10n.T("关闭全渠道接入"))
-                        .SetMessage(L10n.T("关闭后，失去 Wi-Fi 局域网时将不再自动启用 WLAN Direct 与蓝牙自组网。仍可在「通信渠道设置」里手动开启各条链路。"))
+                        .SetMessage(L10n.T("关闭后断网时不再自动启用直连和蓝牙。仍可在通信渠道设置里手动开启。",
+                                           "When off, direct links and Bluetooth will not start automatically offline. You can still enable them in Channel Settings."))
                         .SetPositiveButton(L10n.T("关闭"), (s, e) =>
                         {
                             try
@@ -4089,7 +4099,8 @@ namespace AhoChatA
 
                 var t2 = new TextView(this)
                 {
-                    Text = L10n.T("让另一台设备也打开 AhoChat，连同一个 Wi-Fi，\n两边就会自动出现在对方的列表里。"),
+                    Text = L10n.T("另一台设备打开 AhoChat 并连上同一 Wi-Fi，就会出现在列表里。",
+                                  "Open AhoChat on another device on the same Wi-Fi. It will appear here."),
                     TextSize = IosStyle.CaptionSize
                 };
                 t2.SetTextColor(new Color(TextSub));
@@ -5308,7 +5319,8 @@ namespace AhoChatA
             var peers = bridge.OnlinePeers();
             if (peers == null || peers.Count == 0)
             {
-                L10n.Toast(this, L10n.T("还没有发现在线设备，请确认对方也打开了 App 且在同一网络"),
+                L10n.Toast(this, L10n.T("还没发现设备。确认对方已打开 App 并连接同一网络。",
+                                        "No devices found. Make sure the other device is on the same network and the app is open."),
                     ToastLength.Long).Show();
                 return;
             }
@@ -5890,7 +5902,7 @@ namespace AhoChatA
                     var id = (string)u["id"];
                     if (string.IsNullOrEmpty(id) || covered.Contains(id)) continue;
                     covered.Add(id);
-                    var name = (string)u["name"] ?? id.Substring(0, 10);
+                    var name = (string)u["name"] ?? Short(id, 10);
                     var hasKey = (bool?)u["hasKey"] == true;
                     labels.Add(name + (hasKey ? "" : L10n.T("（等公钥）")));
                     labelKinds.Add(IconKind.Person);
@@ -5910,7 +5922,7 @@ namespace AhoChatA
                     var pending = (int?)p["pending"] ?? 0;
                     var inRouting = (bool?)p["inRouting"] == true;
                     var name = (string)p["name"];
-                    var label = string.IsNullOrEmpty(name) ? peer.Substring(0, 10) : name;
+                    var label = string.IsNullOrEmpty(name) ? Short(peer, 10) : name;
                     labels.Add(label + (hasKey ? "" : L10n.T("（等公钥）")) +
                                (pending > 0 ? L10n.T(" · 待发 ") + pending : "") +
                                (inRouting ? "" : L10n.T(" · 无路由")));
@@ -5967,7 +5979,7 @@ namespace AhoChatA
                     if (conv == null) { L10n.Toast(this, L10n.T("无法进入会话（对方尚未私聊本机）"), ToastLength.Short).Show(); return; }
                     if (dlg != null) { try { dlg.Dismiss(); } catch { } }
                     SwitchConv(conv);
-                    L10n.Toast(this, L10n.T("已进入与 ") + peer.Substring(0, 10) + L10n.T(" 的私聊，发消息即可"),
+                    L10n.Toast(this, L10n.T("已进入与 ") + Short(peer, 10) + L10n.T(" 的私聊，发消息即可"),
                                   ToastLength.Short).Show();
                 };
                 box.AddView(row);
@@ -6098,7 +6110,8 @@ namespace AhoChatA
             section(L10n.T("qaul 公钥指纹"), L10n.T("供对端核对（4 位一组）"), LocalIdentity.Grouped(id.QaulKeyHex));
 
             var tip = IosStyle.BodyText(this,
-                L10n.T("更换指纹后：旧身份立即作废并在局域网重新广播，对端会看到一个新设备；本机聊天记录仍保留。"),
+                L10n.T("更换指纹后旧身份立即作废，对端会看到新设备。本机聊天记录保留。",
+                       "Changing the fingerprint invalidates the old identity. Peers see a new device. Local chat history is kept."),
                 pal, IosStyle.CaptionSize);
             tip.SetTextColor(new Color(pal.Secondary));
             tip.SetPadding(Dp(4), Dp(2), Dp(4), Dp(6));
@@ -6221,8 +6234,8 @@ namespace AhoChatA
                 L10n.T("当前会话：") + Convs.TitleOf(conv) + "\n" +
                 L10n.T("状态：") + (enabled ? L10n.T("已加密（LC1 单层·频道密码）")
                                     : L10n.T("未加密（明文经 qaul / 蓝牙 / 局域网传输）")) + "\n" +
-                L10n.T("说明：qaul 自己的单聊/群聊已端到端加密，中继读不到内容；\n") +
-                L10n.T("这里再加一层，只是为了让 qaul 侧连明文都拿不到。\n") +
+                L10n.T("qaul 私聊和群聊已端到端加密，中继读不到内容。\n", "qaul chats are end-to-end encrypted. Relays cannot read them.\n") +
+                L10n.T("再加一层可让 qaul 侧连明文也拿不到。\n", "The extra layer keeps plaintext away from qaul too.\n") +
                 (enabled ? L10n.T("安全码：") + safety + L10n.T("\n与对方核对一致才说明是同一个密码。") : "");
             box.AddView(info);
 

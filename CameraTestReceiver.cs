@@ -6,11 +6,9 @@ using Android.Util;
 namespace AhoChatA
 {
     /// <summary>
-    /// 调试/远程触发入口：发送广播即可在后台拉起 IP 摄像头共享（默认 720p 后置）。
-    /// 用途：真机自测、以及为 PC 端/自动化预留“远程启动共享”的控制面。
-    /// 仅响应特定 action；调试构建可用，正式发布前可移除或加权限保护。
+    /// 应用内调试入口：供真机自测时显式触发共享管线。接收器不导出，不允许其它应用或局域网设备远程启动摄像头；正式使用应从共享页面启动。
     /// </summary>
-    [BroadcastReceiver(Exported = true)]
+    [BroadcastReceiver(Exported = false)]
     [IntentFilter(new[] { "com.Ahochat.android.IPCAM_TEST" })]
     public class CameraTestReceiver : BroadcastReceiver
     {

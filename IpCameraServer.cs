@@ -42,7 +42,9 @@ namespace AhoChatA
         public static IpCameraServer Instance => _instance;
 
         private readonly object _lock = new object();
-        private bool _running;
+        private volatile bool _running;
+        private int _sessionId;
+        private bool IsCurrentSession(int sessionId) => _running && Volatile.Read(ref _sessionId) == sessionId;
         // 编码器输出格式（4 字节长度前缀 vs 已是 Annex-B）整个会话恒定。
         // 首帧判定后缓存，避免编码主循环每帧做一次 O(帧大小) 的全缓冲扫描（发热/掉帧主因之一）。
         private bool? _annexBFormat;
@@ -51,6 +53,15 @@ namespace AhoChatA
         private Handler _camHandler;
         private CameraDevice _camDevice;
         private CameraCaptureSession _camSession;
+        // Camera2 回调不能取 _rebuildLock：启动/重建线程正持该锁等待回调。
+        private readonly object _cameraStateLock = new object();
+        private int _cameraSessionGeneration;
+        private readonly object _previewLock = new object();
+        private Surface _previewSurface;
+        private ImageReader _mjpegReader;
+        private Surface _mjpegSurface;
+        private readonly object _mjpegLock = new object();
+        private bool _mjpegDisabled; // 设备不支持并发 JPEG 输出时，仅关闭可选通道并保住 H.264 主链路
         private Surface _inputSurface;
         private MediaCodec _encoder;
         private Thread _encoderThread;
@@ -63,6 +74,7 @@ namespace AhoChatA
         private readonly List<StreamViewer> _viewers = new List<StreamViewer>();
         private readonly List<StreamViewer> _tsViewers = new List<StreamViewer>();   // /live.ts 查看端（播放器）
         private readonly List<StreamViewer> _frameViewers = new List<StreamViewer>(); // /frames（WebCodecs 低延迟通道）
+        private readonly List<StreamViewer> _mjpegViewers = new List<StreamViewer>(); // /mjpeg（逐帧 JPEG，兼容无 H.264 硬解的客户端）
         private const int MaxFrameViewers = 24;
         private int _lastKeyReqAt;
         private readonly TsMuxer _ts = new TsMuxer();
@@ -73,8 +85,7 @@ namespace AhoChatA
         // MSE（浏览器）分片缓存：以 IDR 为单位切片，环形保留最近若干个
         private readonly object _segLock = new object();
         private readonly List<Mp4Segment> _segments = new List<Mp4Segment>();
-        private readonly List<byte[]> _segSamples = new List<byte[]>();
-        private long _segBaseDecode;
+        private readonly Mp4SampleBuffer _segSamples = new Mp4SampleBuffer();
         private uint _segSeq;
         private byte[] _initMp4;
         private string _html;
@@ -120,6 +131,7 @@ namespace AhoChatA
 
         /// <summary>编码输出线程是否已产出过第一帧（首帧看门狗判定用）。</summary>
         private volatile int _firstFrameSeen;
+        private long _lastFrameUtcTicks;
         /// <summary>采集会话是否「真正」配置成功：用来替代 CreateSessionInternal(0) 无条件 return true 的假启动。</summary>
         private volatile int _sessionStarted;
         /// <summary>采集会话配置失败（OnConfigureFailed / 建会话抛异常）时置位，供失败回报与重试。</summary>
@@ -128,7 +140,9 @@ namespace AhoChatA
         private ManualResetEvent _sessionReady;
 
         // 当前配置（供 /info 与信标使用）
-        public bool IsRunning { get { lock (_lock) return _running; } }
+        public bool IsRunning { get { return _running; } }
+        public bool HasFrame => _running && _firstFrameSeen != 0;
+        internal int SessionId => Volatile.Read(ref _sessionId);
         public bool Front { get; private set; }
         public ShareSource Source { get; private set; }
 
@@ -153,6 +167,8 @@ namespace AhoChatA
                 int n;
                 lock (_viewers) n = _viewers.Count;
                 lock (_tsViewers) n += _tsViewers.Count;
+                lock (_frameViewers) n += _frameViewers.Count;
+                lock (_mjpegViewers) n += _mjpegViewers.Count;
                 return n;
             }
         }
@@ -173,11 +189,90 @@ namespace AhoChatA
 
         private IpCameraServer() { }
 
+        private void ReportError(string message)
+        {
+            var handlers = OnError;
+            if (handlers == null) return;
+            foreach (Action<string> handler in handlers.GetInvocationList())
+                try { handler(message); } catch { }
+        }
+
+        private void FailSession(int sessionId, string message)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_rebuildLock)
+                {
+                    if (!IsCurrentSession(sessionId)) return;
+                    LastError = message;
+                    ReportError(message);
+                    Stop(); // 中央停止路径按会话通知对应服务释放通知与 WakeLock。
+                }
+            });
+        }
+
+        /// <summary>绑定本机预览 Surface；可在共享启动前调用，并复用同一 Camera2 采集。</summary>
+        public void SetPreviewSurface(Surface surface)
+        {
+            lock (_previewLock)
+            {
+                if (ReferenceEquals(_previewSurface, surface)) return;
+                _previewSurface = surface;
+            }
+            if (_running && Source == ShareSource.Camera)
+                ThreadPool.QueueUserWorkItem(_ => ReconfigurePreviewSession());
+        }
+
+        /// <summary>
+        /// 摘除指定预览面；在 Camera2 会话已切换且不再引用旧面后调用 detached，调用者此时可安全释放 Surface。
+        /// </summary>
+        public void DetachPreviewSurface(Surface expected, Action detached)
+        {
+            bool removed;
+            lock (_previewLock)
+            {
+                removed = expected == null || ReferenceEquals(_previewSurface, expected);
+                if (removed) _previewSurface = null;
+            }
+            if (!_running || Source != ShareSource.Camera || _camDevice == null)
+            {
+                try { detached?.Invoke(); } catch { }
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { ReconfigurePreviewSession(); }
+                finally { try { detached?.Invoke(); } catch { } }
+            });
+        }
+
+        private void ReconfigurePreviewSession()
+        {
+            lock (_rebuildLock)
+            {
+                if (!_running || Source != ShareSource.Camera || _camDevice == null) return;
+                CloseCameraSession();
+                if (!CreateSessionInternal(5000))
+                {
+                    try { Thread.Sleep(200); } catch { }
+                    if (_running && Source == ShareSource.Camera && !CreateSessionInternal(5000))
+                        FailSession(SessionId, LastError ?? L10n.T("采集会话重建失败"));
+                }
+            }
+        }
+
         public bool Start(Context ctx, bool front, int w, int h, int fps, int bitrate)
         {
+            lock (_rebuildLock)
             lock (_lock)
             {
-                if (_running) return true;
+                if (_running)
+                {
+                    if (Source == ShareSource.Camera) return true;
+                    LastError = L10n.T("请先停止当前屏幕共享");
+                    return false;
+                }
+                Interlocked.Increment(ref _sessionId);
                 LastError = null;
                 _annexBFormat = null;   // 新会话：重置编码格式缓存
                 try
@@ -193,6 +288,7 @@ namespace AhoChatA
                     _firstFrameSeen = 0;
                     _sessionStarted = 0;
                     _sessionFailed = 0;
+                    _mjpegDisabled = false;
                     _sessionReady = new ManualResetEvent(false);
                     Source = ShareSource.Camera;
                     Front = front;
@@ -221,8 +317,9 @@ namespace AhoChatA
                     // 2) HTTP 流服务
                     StartHttp();
 
-                    // 3) UDP 信标
+                    // 3) UDP 信标和显示方向监听（相机旋转只更新元数据，不重建采集）
                     StartBeacon();
+                    StartDisplayWatcher();
 
                     // 4) 码率自适应控制器
                     StartAbr();
@@ -234,7 +331,7 @@ namespace AhoChatA
                 catch (Exception ex)
                 {
                     LastError = ex.Message;
-                    OnError?.Invoke(ex.Message);
+                    ReportError(ex.Message);
                     Stop();
                     return false;
                 }
@@ -248,9 +345,21 @@ namespace AhoChatA
         /// <param name="shortSide">画质上限：屏幕短边像素（720 / 1080）</param>
         public bool StartScreen(Context ctx, int resultCode, Intent data, int shortSide, int fps, int bitrate)
         {
+            lock (_rebuildLock)
             lock (_lock)
             {
-                if (_running) return true;
+                if (_running)
+                {
+                    if (Source == ShareSource.Screen) return true;
+                    LastError = L10n.T("请先停止当前摄像头共享");
+                    return false;
+                }
+                if (resultCode != (int)Android.App.Result.Ok || data == null)
+                {
+                    LastError = L10n.T("屏幕录制授权无效，请重新开始共享");
+                    return false;
+                }
+                Interlocked.Increment(ref _sessionId);
                 LastError = null;
                 _annexBFormat = null;   // 新会话：重置编码格式缓存
                 try
@@ -264,6 +373,7 @@ namespace AhoChatA
                     _firstFrameSeen = 0;
                     _sessionStarted = 0;
                     _sessionFailed = 0;
+                    _mjpegDisabled = false;
                     _sessionReady = new ManualResetEvent(false);
                     Source = ShareSource.Screen;
                     Front = false;
@@ -281,7 +391,7 @@ namespace AhoChatA
                     _running = true;
                     StartTime = DateTime.Now;
 
-                    BuildLadder(sw, sh, bitrate, shortSide);
+                    BuildLadder(sw, sh, bitrate, _maxShortSide);
                     int w0, h0, br0;
                     CurrentRung(out w0, out h0, out br0);
                     Width = w0; Height = h0; Bitrate = br0;
@@ -319,7 +429,7 @@ namespace AhoChatA
                 catch (Exception ex)
                 {
                     LastError = ex.Message;
-                    OnError?.Invoke(ex.Message);
+                    ReportError(ex.Message);
                     Stop();
                     return false;
                 }
@@ -397,28 +507,13 @@ namespace AhoChatA
             catch (Exception ex) { Log.Warn("IpCam", "即时构造 init 段失败：" + ex.Message); }
         }
 
-        /// <summary>
-        /// 主动往编码器输入 Surface 画一帧，唤醒「屏幕静止 → 不产帧 → 编码器饿死」的链路。
-        /// 【为什么】COLOR_FormatSurface 的输入 Surface 支持 lockCanvas 软件绘制，无需 GLES 管线；
-        /// 画一帧后编码器会立刻吐出 config + IDR，参数集/init 段随之就绪。部分 ROM 不支持
-        /// 在 MediaCodec 输入 Surface 上绘制，catch 后由首帧看门狗的请求关键帧 + 明确错误回报兜底。
-        /// </summary>
+        /// <summary>请求真实采集源的关键帧，不向已由 Camera2/VirtualDisplay 占用的输入 Surface 绘图。</summary>
         private void KickFirstFrame()
         {
-            var s = _inputSurface;
-            if (s == null) return;
-            try
-            {
-                var canvas = s.LockCanvas(null);
-                if (canvas == null) return;
-                try { canvas.DrawColor(Android.Graphics.Color.Black); }
-                finally { s.UnlockCanvasAndPost(canvas); }
-                Log.Warn("IpCam", "已主动喂一帧，唤醒静止画面下的编码器");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("IpCam", "主动喂帧失败（该机型不支持在编码输入 Surface 上绘制）：" + ex.Message);
-            }
+            // MediaCodec 的输入 Surface 由采集源独占；LockCanvas 不是可靠的首帧恢复方案。
+            // 参数集可以单独就绪，但只有真实采集帧才能被计为首帧。
+            TryEnsureInitFromOutputFormat();
+            RequestSyncFrameNow();
         }
 
         /// <summary>请求编码器立刻产一个同步帧（IDR）：看门狗喂帧失败时的兜底。</summary>
@@ -522,10 +617,14 @@ namespace AhoChatA
 
         public void Stop()
         {
+            lock (_rebuildLock)
             lock (_lock)
             {
-                if (!_running && _camDevice == null && _http == null) { /* still cleanup */ }
+                bool wasRunning = _running;
+                int stoppedSession = _sessionId;
                 _running = false;
+                if (wasRunning) SendStopBeacon();
+                UsedHttpPort = 0;
                 try { if (_settings != null) _settings.Changed -= OnSettingsChanged; } catch { }
 
                 try { _beaconThread?.Interrupt(); } catch { }
@@ -544,11 +643,12 @@ namespace AhoChatA
                 lock (_viewers) { all.AddRange(_viewers); _viewers.Clear(); }
                 lock (_tsViewers) { all.AddRange(_tsViewers); _tsViewers.Clear(); }
                 lock (_frameViewers) { all.AddRange(_frameViewers); _frameViewers.Clear(); }
+                lock (_mjpegViewers) { all.AddRange(_mjpegViewers); _mjpegViewers.Clear(); }
                 foreach (var v in all) { try { v.Close(); } catch { } }
                 lock (_segLock)
                 {
                     _segments.Clear();
-                    _segSamples.Clear();
+                    _segSamples.Reset();
                     _initMp4 = null;
                     Monitor.PulseAll(_segLock);   // 叫醒等待分片的请求，让它们尽快返回
                 }
@@ -572,10 +672,21 @@ namespace AhoChatA
                 try { if (_dm != null && _dispListener != null) _dm.UnregisterDisplayListener(_dispListener); } catch { }
                 _dispListener = null; _dm = null;
 
-                try { _camSession?.Close(); } catch { }
-                _camSession = null;
-                try { _camDevice?.Close(); } catch { }
-                _camDevice = null;
+                lock (_cameraStateLock)
+                {
+                    CloseCameraSession();
+                    var device = _camDevice;
+                    _camDevice = null;
+                    try { device?.Close(); } catch { }
+                }
+                lock (_mjpegLock)
+                {
+                    try { _mjpegReader?.SetOnImageAvailableListener(null, null); } catch { }
+                    try { _mjpegReader?.Close(); } catch { }
+                    _mjpegReader = null;
+                    _mjpegSurface = null;
+                    _mjpegDisabled = false;
+                }
 
                 if (_encoder != null)
                 {
@@ -588,13 +699,15 @@ namespace AhoChatA
 
                 try { _camThread?.QuitSafely(); } catch { }
                 _camThread = null;
+                _camHandler = null;
+                _sessionReady = null;
+                _dispTick = 0;
 
-                // 屏幕共享结束后，把承载 MediaProjection 的前台服务一起收掉（不阻塞 Stop 流程）
-                if (wasScreen)
+                // 两类前台服务都按停止前的会话收尾；旧清理任务不能关闭后来启动的共享。
+                if (wasRunning)
                 {
-                    var c = _ctx;
-                    if (c != null)
-                        ThreadPool.QueueUserWorkItem(__ => { try { c.StopService(new Intent(c, typeof(ScreenCastService))); } catch { } });
+                    if (wasScreen) ScreenCastService.CaptureStopped(stoppedSession);
+                    else CameraShareService.CaptureStopped(stoppedSession);
                 }
             }
         }
@@ -610,8 +723,7 @@ namespace AhoChatA
             try
             {
                 var dmgr = _ctx.GetSystemService(Context.DisplayService) as DisplayManager;
-                var disps = dmgr?.GetDisplays();
-                var disp = (disps != null && disps.Length > 0) ? disps[0] : null;
+                var disp = dmgr?.GetDisplay(Display.DefaultDisplay);
                 if (disp != null)
                 {
                     var m = new Android.Util.DisplayMetrics();
@@ -707,26 +819,40 @@ namespace AhoChatA
             {
                 _dm = _ctx.GetSystemService(Context.DisplayService) as DisplayManager;
                 if (_dm == null) return;
-                _dispListener = new ScreenDisplayListener(this);
+                _dispListener = new ScreenDisplayListener(this, _sessionId);
                 _dm.RegisterDisplayListener(_dispListener, GetCamHandler());
             }
             catch (Exception ex) { Log.Warn("IpCam", "显示监听失败：" + ex.Message); }
         }
 
         /// <summary>屏幕方向变化（UI 回调线程）：防抖后重建，避免旋转动画期间反复拆装编码器。</summary>
-        internal void OnDisplayChanged(int displayId)
+        internal void OnDisplayChanged(int displayId, int sessionId)
         {
-            if (!_running || Source != ShareSource.Screen) return;
+            if (displayId != Display.DefaultDisplay || !IsCurrentSession(sessionId)) return;
             int now = System.Environment.TickCount;
             lock (_lock)
             {
-                if (unchecked(now - _dispTick) < 800) return;
+                if (_dispTick != 0 && unchecked(now - _dispTick) < 800) return;
                 _dispTick = now;
             }
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                try { Thread.Sleep(900); } catch { }
-                try { RefreshScreenGeometry(); } catch (Exception ex) { Log.Warn("IpCam", "旋转重建失败：" + ex.Message); }
+                try
+                {
+                    Thread.Sleep(900);
+                    lock (_rebuildLock)
+                    {
+                        if (!IsCurrentSession(sessionId)) return;
+                        if (Source == ShareSource.Screen) RefreshScreenGeometry();
+                        else
+                        {
+                            int rotation = ComputeRotation(Front);
+                            if (Rotation != rotation) Log.Warn("IpCam", "相机显示方向变化 " + Rotation + " → " + rotation);
+                            Rotation = rotation;
+                        }
+                    }
+                }
+                catch (Exception ex) { Log.Warn("IpCam", "旋转重建失败：" + ex.Message); }
             });
         }
 
@@ -749,11 +875,17 @@ namespace AhoChatA
         }
 
         /// <summary>系统侧停止共享（用户点通知栏"停止共享"/权限被收回）。</summary>
-        internal void OnProjectionStopped()
+        internal void OnProjectionStopped(ProjectionStopCallback callback)
         {
-            if (!_running || Source != ShareSource.Screen) return;
-            Log.Warn("IpCam", "系统已停止屏幕录制，关闭共享");
-            ThreadPool.QueueUserWorkItem(_ => { try { Stop(); } catch { } });
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_rebuildLock)
+                {
+                    if (!_running || Source != ShareSource.Screen || !ReferenceEquals(_mpCb, callback)) return;
+                    Log.Warn("IpCam", "系统已停止屏幕录制，关闭共享");
+                    try { Stop(); } catch { }
+                }
+            });
         }
 
         /* ===================== 摄像头 + 硬编码 ===================== */
@@ -766,6 +898,12 @@ namespace AhoChatA
             string camId = PickCamera(cm, Front);
             if (camId == null) { LastError = Front ? "未发现前置摄像头" : "未发现后置摄像头"; return false; }
 
+            // 按 Camera2 实际支持的 Surface 输出挑选横屏 16:9 档，避免把不支持的
+            // 1280x720 / 1920x1080 直接送入采集会话而导致部分机型配置失败。
+            Apply16By9CaptureSize();
+            _capW = Width; _capH = Height;
+            BuildLadder(Width, Height, Bitrate, Math.Min(Width, Height));
+
             // 编码器
             if (!CreateEncoderSurface()) return false;
 
@@ -775,18 +913,48 @@ namespace AhoChatA
             _camHandler = new Handler(_camThread.Looper);
 
             bool opened = false;
+            int cameraSessionId = SessionId;
+            var cameraHandler = _camHandler;
             var are = new ManualResetEvent(false);
+            Action<CameraDevice, string> failed = (device, message) =>
+            {
+                lock (_cameraStateLock)
+                {
+                    bool current = IsCurrentSession(cameraSessionId)
+                        && ReferenceEquals(_camHandler, cameraHandler)
+                        && (_camDevice == null || ReferenceEquals(_camDevice, device));
+                    try { device?.Close(); } catch { }
+                    if (!current) return;
+                    CloseCameraSession();
+                    _camDevice = null;
+                    LastError = message;
+                    _sessionFailed = 1;
+                    _sessionStarted = 0;
+                    _sessionReady?.Set();
+                    are.Set();
+                    FailSession(cameraSessionId, message);
+                }
+            };
             var cb = new CameraStateCallback(
                 device =>
                 {
-                    _camDevice = device;
-                    Log.Warn("IpCam", "相机已打开，准备创建会话");
-                    CreateSession();
-                    opened = true;
-                    are.Set();
+                    lock (_cameraStateLock)
+                    {
+                        if (!IsCurrentSession(cameraSessionId) || !ReferenceEquals(_camHandler, cameraHandler))
+                        {
+                            try { device.Close(); } catch { }
+                            are.Set();
+                            return;
+                        }
+                        _camDevice = device;
+                        Log.Warn("IpCam", "相机已打开，准备创建会话");
+                        CreateSession();
+                        opened = true;
+                        are.Set();
+                    }
                 },
-                () => { LastError = L10n.T("摄像头已断开"); are.Set(); },
-                err => { LastError = L10n.T("摄像头打开错误：") + err; are.Set(); });
+                device => failed(device, L10n.T("摄像头已断开")),
+                (device, err) => failed(device, L10n.T("摄像头打开错误：") + err));
 
             try
             {
@@ -809,8 +977,7 @@ namespace AhoChatA
             if (_sessionStarted == 0 || _sessionFailed != 0)
             {
                 Log.Warn("IpCam", "采集会话首次配置失败：" + (LastError ?? "OnConfigureFailed") + "，重试一次");
-                try { _camSession?.Close(); } catch { }
-                _camSession = null;
+                CloseCameraSession();
                 _sessionFailed = 0;
                 _sessionStarted = 0;
                 _sessionReady = new ManualResetEvent(false);
@@ -822,7 +989,7 @@ namespace AhoChatA
             {
                 LastError = L10n.T("采集会话配置失败：") + (LastError ?? "OnConfigureFailed");
                 Log.Warn("IpCam", LastError);
-                OnError?.Invoke(LastError);
+                ReportError(LastError);
                 return false;   // 真失败：Start() 会 Stop() 并把原因回报给界面
             }
 
@@ -835,6 +1002,15 @@ namespace AhoChatA
         /// <summary>按当前 Width/Height/Bitrate 创建编码器 + 输入 Surface（不动摄像头设备）。</summary>
         private bool CreateEncoderSurface()
         {
+            _firstFrameSeen = 0;
+            Interlocked.Exchange(ref _lastFrameUtcTicks, 0);
+            _annexBFormat = null;
+            lock (_segLock)
+            {
+                _spsAnnexB = null;
+                _ppsAnnexB = null;
+                _initMp4 = null;
+            }
             MediaCodec enc = null;
             try
             {
@@ -912,82 +1088,290 @@ namespace AhoChatA
         /// 创建采集会话。waitMs &gt; 0 时同步等待配置完成——只允许在"非相机回调线程"里调用，
         /// 否则会与投递到 _camHandler 的会话回调互相等待而死锁。
         /// </summary>
+        private void CloseCameraSession()
+        {
+            lock (_cameraStateLock)
+            {
+                ++_cameraSessionGeneration;
+                var session = _camSession;
+                _camSession = null;
+                try { session?.StopRepeating(); } catch { }
+                try { session?.Close(); } catch { }
+            }
+        }
+
         private bool CreateSessionInternal(int waitMs)
         {
-            if (_camDevice == null || _inputSurface == null) return false;
-
-            var surface = _inputSurface;
             var done = new ManualResetEvent(false);
-            // 【为什么】真实结果写到成员字段里，供 OpenCameraAndEncoder 在「非回调线程」
-            // 等待并判定；旧的局部 started 只服务于 waitMs>0 的同步路径。
-            var ready = _sessionReady;
-            if (ready != null) ready.Reset();
             bool started = false;
-            _sessionStarted = 0;
-            _sessionFailed = 0;
+            int generation;
+            lock (_cameraStateLock)
+            {
+                if (!_running || _camDevice == null || _inputSurface == null) return false;
+                var device = _camDevice;
+                var handler = _camHandler;
+                var surface = _inputSurface;
+                int sessionId = SessionId;
+                generation = ++_cameraSessionGeneration;
+                Surface mjpeg = Source == ShareSource.Camera && !_mjpegDisabled ? _mjpegSurface : null;
+                Surface preview;
+                lock (_previewLock) preview = Source == ShareSource.Camera ? _previewSurface : null;
+                if (preview != null && (preview == surface || preview == mjpeg)) preview = null;
+                var outputs = new List<Surface> { surface };
+                if (mjpeg != null) outputs.Add(mjpeg);
+                if (preview != null) outputs.Add(preview);
+                var ready = _sessionReady;
+                ready?.Reset();
+                _sessionStarted = 0;
+                _sessionFailed = 0;
+                Func<bool> current = () => IsCurrentSession(sessionId)
+                    && generation == _cameraSessionGeneration
+                    && ReferenceEquals(_camDevice, device) && ReferenceEquals(_inputSurface, surface)
+                    && ReferenceEquals(_camHandler, handler);
+                Action<bool, string> complete = (ok, message) =>
+                {
+                    started = ok;
+                    _sessionStarted = ok ? 1 : 0;
+                    _sessionFailed = ok ? 0 : 1;
+                    if (message != null)
+                    {
+                        LastError = message;
+                        Log.Warn("IpCam", message);
+                        ThreadPool.QueueUserWorkItem(_ => ReportError(message));
+                    }
+                    done.Set();
+                    ready?.Set();
+                };
+                try
+                {
+                    var cb = new SessionStateCallback(
+                        session =>
+                        {
+                            lock (_cameraStateLock)
+                            {
+                                if (!current())
+                                {
+                                    try { session.Close(); } catch { }
+                                    done.Set();
+                                    return;
+                                }
+                                _camSession = session;
+                                try
+                                {
+                                    var builder = device.CreateCaptureRequest(CameraTemplate.Record);
+                                    builder.AddTarget(surface);
+                                    if (mjpeg != null)
+                                    {
+                                        builder.AddTarget(mjpeg);
+                                        try { builder.Set(CaptureRequest.JpegQuality, (Java.Lang.Byte)(sbyte)Settings.JpegQuality); } catch { }
+                                    }
+                                    if (preview != null) builder.AddTarget(preview);
+                                    session.SetRepeatingRequest(builder.Build(), null, handler);
+                                    complete(true, null);
+                                    Log.Warn("IpCam", "会话已配置，开始向编码器推送帧 " + Width + "x" + Height + "@" + Bitrate);
+                                }
+                                catch (Exception ex) { complete(false, L10n.T("开始预览失败：") + ex.Message); }
+                            }
+                        },
+                        session =>
+                        {
+                            lock (_cameraStateLock)
+                            {
+                                try { session.Close(); } catch { }
+                                if (!current()) { done.Set(); return; }
+                                if (mjpeg != null && !_mjpegDisabled)
+                                {
+                                    _mjpegDisabled = true;
+                                    try { _mjpegReader?.SetOnImageAvailableListener(null, null); _mjpegReader?.Close(); } catch { }
+                                    _mjpegReader = null;
+                                    _mjpegSurface = null;
+                                    Log.Warn("IpCam", "Camera2 不支持当前多路输出组合，关闭可选 JPEG 通道后重试");
+                                }
+                                // 唤醒调用者，由它重试；递归异步重试会丢失原同步等待者的完成信号。
+                                complete(false, L10n.T("摄像头会话配置失败（OnConfigureFailed）"));
+                            }
+                        });
+                    device.CreateCaptureSession(outputs, cb, handler);
+                }
+                catch (Exception ex) { complete(false, L10n.T("创建会话失败：") + ex.Message); }
+            }
+            // 等待期间不能持回调锁；超时后使迟到的配置结果失效。
+            if (waitMs > 0)
+            {
+                if (done.WaitOne(waitMs)) return started;
+                lock (_cameraStateLock)
+                    if (generation == _cameraSessionGeneration) ++_cameraSessionGeneration;
+                return false;
+            }
+            return true;
+        }
 
+        /// <summary>为预览与编码共用采集面选择相机支持的横屏 16:9 尺寸。</summary>
+        public static Android.Util.Size SelectCaptureSize(Context ctx, bool front, int requestedWidth, int requestedHeight)
+        {
+            int fallbackWidth = Math.Max(2, requestedWidth & ~1);
+            int fallbackHeight = Math.Max(2, requestedHeight & ~1);
             try
             {
-                var outputs = new List<Surface> { surface };
-                var cb = new SessionStateCallback(
-                    session =>
+                var app = ctx?.ApplicationContext ?? ctx;
+                var manager = app?.GetSystemService(Context.CameraService) as CameraManager;
+                if (manager == null) return new Android.Util.Size(fallbackWidth, fallbackHeight);
+                string selectedId = null;
+                var ids = manager.GetCameraIdList();
+                int wanted = front ? (int)LensFacing.Front : (int)LensFacing.Back;
+                foreach (var id in ids)
+                {
+                    var facing = manager.GetCameraCharacteristics(id).Get(CameraCharacteristics.LensFacing) as Java.Lang.Integer;
+                    if (facing != null && facing.IntValue() == wanted) { selectedId = id; break; }
+                }
+                if (selectedId == null)
+                {
+                    foreach (var id in ids)
                     {
-                        _camSession = session;
-                        try
-                        {
-                            var builder = _camDevice.CreateCaptureRequest(CameraTemplate.Record);
-                            builder.AddTarget(surface);
-                            session.SetRepeatingRequest(builder.Build(), null, _camHandler);
-                            started = true;
-                            _sessionStarted = 1;   // 真实配置成功
-                            Log.Warn("IpCam", "会话已配置，开始向编码器推送帧 " + Width + "x" + Height + "@" + Bitrate);
-                        }
-                        catch (Exception ex)
-                        {
-                            // SetRepeatingRequest 失败也算失败，不能让上层以为起来了。
-                            started = false;
-                            _sessionStarted = 0;
-                            _sessionFailed = 1;
-                            LastError = L10n.T("开始预览失败：") + ex.Message;
-                            OnError?.Invoke(LastError);
-                            Log.Warn("IpCam", "开始预览失败：" + ex.Message);
-                        }
-                        finally { done.Set(); if (ready != null) ready.Set(); }
-                    },
-                    session =>
-                    {
-                        // 【为什么 · 假启动根治】OnConfigureFailed 必须置失败状态。
-                        // 旧实现只写日志，而 waitMs==0 分支无条件 return true，
-                        // 上层完全不知道失败，于是「摄像头/屏幕半天出不来画面」。
-                        started = false;
-                        _sessionStarted = 0;
-                        _sessionFailed = 1;
-                        LastError = L10n.T("摄像头会话配置失败（OnConfigureFailed）");
-                        OnError?.Invoke(LastError);
-                        Log.Warn("IpCam", LastError);
-                        done.Set();
-                        if (ready != null) ready.Set();
-                    });
-                _camDevice.CreateCaptureSession(outputs, cb, _camHandler);
+                        var facing = manager.GetCameraCharacteristics(id).Get(CameraCharacteristics.LensFacing) as Java.Lang.Integer;
+                        if (facing == null || facing.IntValue() != (int)LensFacing.External) { selectedId = id; break; }
+                    }
+                }
+                if (selectedId == null && ids.Length > 0) selectedId = ids[0];
+                if (selectedId == null) return new Android.Util.Size(fallbackWidth, fallbackHeight);
+
+                var characteristics = manager.GetCameraCharacteristics(selectedId);
+                var map = characteristics.Get(CameraCharacteristics.ScalerStreamConfigurationMap)
+                    as Android.Hardware.Camera2.Params.StreamConfigurationMap;
+                var sizes = map?.GetOutputSizes(Java.Lang.Class.FromType(typeof(Android.Graphics.SurfaceTexture)));
+                if (sizes == null || sizes.Length == 0) return new Android.Util.Size(fallbackWidth, fallbackHeight);
+
+                var candidates = new List<int[]>();
+                foreach (var size in sizes)
+                    if (size != null) candidates.Add(new[] { size.Width, size.Height });
+                var selected = VideoSizePolicy.SelectCameraSize(candidates, fallbackWidth, fallbackHeight);
+                return new Android.Util.Size(selected[0], selected[1]);
             }
             catch (Exception ex)
             {
-                started = false;
-                _sessionStarted = 0;
-                _sessionFailed = 1;
-                LastError = L10n.T("创建会话失败：") + ex.Message;
-                OnError?.Invoke(LastError);
-                Log.Warn("IpCam", LastError);
-                done.Set();
-                if (ready != null) ready.Set();
+                Log.Warn("IpCam", "选择相机采集尺寸失败：" + ex.Message);
+                return new Android.Util.Size(fallbackWidth, fallbackHeight);
+            }
+        }
+
+        private void Apply16By9CaptureSize()
+        {
+            var selected = SelectCaptureSize(_ctx, Front, Width, Height);
+            Width = selected.Width;
+            Height = selected.Height;
+            Log.Warn("IpCam", "相机请求采集尺寸=" + Width + "x" + Height);
+        }
+
+        /// <summary>只在有 JPEG 观看端时创建可选 Camera2 输出。</summary>
+        private bool EnsureMjpegReader()
+        {
+            if (!_running || Source != ShareSource.Camera || _camDevice == null || _camHandler == null) return false;
+            if (_mjpegDisabled) return false;
+            lock (_mjpegLock)
+            {
+                if (_mjpegSurface != null) return !_mjpegDisabled;
+                if (!CreateMjpegReader()) return false;
             }
 
-            // waitMs>0：同步等真实结果（仅用于非相机回调线程，如 RebuildPipeline）。
-            if (waitMs > 0) return done.WaitOne(waitMs) && started;
-            // waitMs==0：在相机 OnOpened 回调线程里发起，绝不能阻塞等待（会与投递到同一
-            // Handler 的会话回调互相等死锁）。返回 true 只代表「已发起」，真实成败由
-            // _sessionStarted/_sessionFailed 交给 OpenCameraAndEncoder 判定，不再是假成功。
-            return true;
+            ReconfigurePreviewSession();
+            return _running && Source == ShareSource.Camera && !_mjpegDisabled && _mjpegSurface != null;
+        }
+
+        private bool CreateMjpegReader()
+        {
+            try
+            {
+                var cm = _ctx.GetSystemService(Context.CameraService) as CameraManager;
+                if (cm == null) return false;
+                string camId = PickCamera(cm, Front);
+                if (camId == null) return false;
+                var characteristics = cm.GetCameraCharacteristics(camId);
+                var map = characteristics.Get(CameraCharacteristics.ScalerStreamConfigurationMap)
+                    as Android.Hardware.Camera2.Params.StreamConfigurationMap;
+                var sizes = map?.GetOutputSizes((int)Android.Graphics.ImageFormatType.Jpeg);
+                if (sizes == null || sizes.Length == 0) return false;
+
+                Android.Util.Size best = null;
+                double bestScore = double.MaxValue;
+                foreach (var size in sizes)
+                {
+                    if (size == null || size.Width <= 0 || size.Height <= 0) continue;
+                    double ratio = (double)size.Width / size.Height;
+                    if (ratio < 1.70 || ratio > 1.82 || size.Height > 720) continue;
+                    double score = Math.Abs(ratio - 16.0 / 9.0) * 2000.0
+                                 + Math.Abs(size.Height - 720);
+                    if (score < bestScore) { best = size; bestScore = score; }
+                }
+                if (best == null) { Log.Warn("IpCam", "设备没有合适的 16:9 JPEG 尺寸，跳过兼容通道"); return false; }
+
+                var reader = ImageReader.NewInstance(best.Width, best.Height, Android.Graphics.ImageFormatType.Jpeg, 3);
+                reader.SetOnImageAvailableListener(new MjpegImageListener(this), _camHandler);
+                _mjpegReader = reader;
+                _mjpegSurface = reader.Surface;
+                Log.Warn("IpCam", "JPEG 兼容通道已就绪 " + best.Width + "x" + best.Height);
+                return true;
+            }
+            catch (Exception ex) { Log.Warn("IpCam", "JPEG 兼容通道初始化失败：" + ex.Message); return false; }
+        }
+
+        private void ReleaseMjpegReaderIfUnused()
+        {
+            lock (_mjpegViewers)
+                if (_mjpegViewers.Count != 0) return;
+            lock (_mjpegLock)
+            {
+                if (_mjpegReader == null) return;
+                try { _mjpegReader.SetOnImageAvailableListener(null, null); } catch { }
+                try { _mjpegReader.Close(); } catch { }
+                _mjpegReader = null;
+                _mjpegSurface = null;
+            }
+            if (_running && Source == ShareSource.Camera)
+                ThreadPool.QueueUserWorkItem(_ => ReconfigurePreviewSession());
+        }
+
+        private sealed class MjpegImageListener : Java.Lang.Object, ImageReader.IOnImageAvailableListener
+        {
+            private readonly IpCameraServer _owner;
+            public MjpegImageListener(IpCameraServer owner) { _owner = owner; }
+
+            public void OnImageAvailable(ImageReader reader)
+            {
+                Image image = null;
+                try
+                {
+                    image = reader.AcquireLatestImage();
+                    var planes = image?.GetPlanes();
+                    if (planes == null || planes.Length == 0) return;
+                    var buffer = planes[0].Buffer;
+                    if (buffer == null) return;
+                    buffer.Position(0);
+                    var jpeg = new byte[buffer.Remaining()];
+                    buffer.Get(jpeg);
+                    if (jpeg.Length > 8) _owner.BroadcastMjpeg(jpeg);
+                }
+                catch (Exception ex) { Log.Warn("IpCam", "读取 JPEG 帧失败：" + ex.Message); }
+                finally { try { image?.Close(); } catch { } }
+            }
+        }
+
+        private void BroadcastMjpeg(byte[] jpeg)
+        {
+            List<StreamViewer> snapshot;
+            lock (_mjpegViewers)
+            {
+                if (_mjpegViewers.Count == 0) return;
+                snapshot = new List<StreamViewer>(_mjpegViewers);
+            }
+            // 帧协议为 4 字节大端长度 + JPEG 数据，逐帧独立可解码。
+            var packet = new byte[4 + jpeg.Length];
+            packet[0] = (byte)(jpeg.Length >> 24);
+            packet[1] = (byte)(jpeg.Length >> 16);
+            packet[2] = (byte)(jpeg.Length >> 8);
+            packet[3] = (byte)jpeg.Length;
+            Buffer.BlockCopy(jpeg, 0, packet, 4, jpeg.Length);
+            for (int i = 0; i < snapshot.Count; i++)
+                try { snapshot[i].Enqueue(packet, true); } catch { }
         }
 
         private string PickCamera(CameraManager cm, bool front)
@@ -1018,11 +1402,17 @@ namespace AhoChatA
         {
             try
             {
-                var wm = _ctx.GetSystemService(Context.WindowService) as Android.Views.IWindowManager;
-                int deg = 0;
-                if (wm != null)
+                var dm = _ctx.GetSystemService(Context.DisplayService) as DisplayManager;
+                var display = dm?.GetDisplay(Display.DefaultDisplay);
+                if (display == null)
                 {
-                    var rot = wm.DefaultDisplay.Rotation;
+                    var wm = _ctx.GetSystemService(Context.WindowService) as Android.Views.IWindowManager;
+                    display = wm?.DefaultDisplay;
+                }
+                int deg = 0;
+                if (display != null)
+                {
+                    var rot = display.Rotation;
                     if (rot == SurfaceOrientation.Rotation0) deg = 0;
                     else if (rot == SurfaceOrientation.Rotation90) deg = 90;
                     else if (rot == SurfaceOrientation.Rotation180) deg = 180;
@@ -1050,6 +1440,9 @@ namespace AhoChatA
 
         private void EncoderLoop()
         {
+            var encoder = _encoder;
+            int sessionId = SessionId;
+            if (encoder == null) return;
             var info = new MediaCodec.BufferInfo();
             long frameCount = 0;
             // 首帧看门狗：屏幕静止时 VirtualDisplay 不产帧、KEY_REPEAT_PREVIOUS_FRAME_AFTER
@@ -1060,12 +1453,21 @@ namespace AhoChatA
             Log.Warn("IpCam", "编码输出线程启动，等待首帧…");
             try
             {
-                while (_running && _encoder != null)
+                while (IsCurrentSession(sessionId) && ReferenceEquals(_encoder, encoder))
                 {
                     int idx;
-                    try { idx = _encoder.DequeueOutputBuffer(info, 10000); }
-                    catch (Java.Lang.IllegalStateException) { break; }
-                    catch (Exception) { break; }
+                    try { idx = encoder.DequeueOutputBuffer(info, 10000); }
+                    catch (Exception ex)
+                    {
+                        if (IsCurrentSession(sessionId) && ReferenceEquals(_encoder, encoder))
+                            FailSession(sessionId, L10n.T("编码线程异常：") + ex.Message);
+                        break;
+                    }
+                    if (!IsCurrentSession(sessionId) || !ReferenceEquals(_encoder, encoder))
+                    {
+                        if (idx >= 0) try { encoder.ReleaseOutputBuffer(idx, false); } catch { }
+                        break;
+                    }
 
                     // 主动加密关键帧：编码器默认 1s 一个 IDR，导致 MSE 分片粒度也是 1s。
                     // 每 ~450ms 请求一次同步帧，分片缩到 0.5s，网页延迟直接砍半。
@@ -1076,7 +1478,7 @@ namespace AhoChatA
                         {
                             var prm = new Bundle();
                             prm.PutInt(MediaCodec.ParameterKeyRequestSyncFrame, 1);
-                            _encoder.SetParameters(prm);
+                            encoder.SetParameters(prm);
                         }
                         catch { }
                     }
@@ -1086,7 +1488,7 @@ namespace AhoChatA
                         // 单帧处理必须隔离异常：任何一帧解析异常都不允许打死整个编码线程
                         try
                         {
-                            var bb = _encoder.GetOutputBuffer(idx);
+                            var bb = encoder.GetOutputBuffer(idx);
                             bool isConfig = (info.Flags & MediaCodecBufferFlags.CodecConfig) != 0;
                             bool isKey = (info.Flags & MediaCodecBufferFlags.KeyFrame) != 0;
 
@@ -1121,10 +1523,11 @@ namespace AhoChatA
                                         }
                                         BroadcastRaw(outp, isKey);  // 裸 H.264（视频/h264）
                                         BroadcastTs(outp, isKey);   // MPEG-TS（PotPlayer / VLC）
-                                        AddMp4Sample(avcc, isKey);  // 浏览器 MSE 分片 MP4
+                                        AddMp4Sample(avcc, isKey, info.PresentationTimeUs);  // 浏览器 MSE 分片 MP4
                                         BroadcastFrames(avcc, isKey);  // 浏览器 WebCodecs 低延迟通道
                                         frameCount++;
-                                        _firstFrameSeen = 1;   // 首帧看门狗：已产帧，停止喂帧
+                                        Interlocked.Exchange(ref _lastFrameUtcTicks, DateTime.UtcNow.Ticks);
+                                        _firstFrameSeen = 1;
                                         if (frameCount == 1) Log.Warn("IpCam", "首帧已广播 isKey=" + isKey + " len=" + annexb.Length + " viewers=" + ViewerCount);
                                         else if (frameCount % 120 == 0) Log.Warn("IpCam", "已广播帧数=" + frameCount + " viewers=" + ViewerCount);
                                     }
@@ -1132,7 +1535,7 @@ namespace AhoChatA
                             }
                         }
                         catch (Exception ex) { Log.Warn("IpCam", "处理编码输出异常：" + ex.Message); }
-                        finally { try { _encoder.ReleaseOutputBuffer(idx, false); } catch { } }
+                        finally { try { encoder.ReleaseOutputBuffer(idx, false); } catch { } }
                     }
                     else if ((MediaCodecInfoState)idx == MediaCodecInfoState.OutputFormatChanged)
                     {
@@ -1159,14 +1562,19 @@ namespace AhoChatA
                     if (_running && frameCount == 0 && kicks >= 3
                         && unchecked(System.Environment.TickCount - loopStartTick) >= firstFrameTimeoutMs)
                     {
-                        loopStartTick = System.Environment.TickCount;
-                        Log.Warn("IpCam", "首帧看门狗：喂帧后仍无编码输出，回报错误供上层重试");
-                        OnError?.Invoke(L10n.T("编码器长时间无输出（首帧看门狗）"));
+                        Log.Warn("IpCam", "首帧看门狗：重试后仍无真实采集帧，停止共享");
+                        FailSession(sessionId, L10n.T("编码器长时间无输出（首帧看门狗）"));
+                        break;
                     }
                 }
             }
             catch (ThreadInterruptedException) { }
-            catch (Exception ex) { Log.Warn("IpCam", "编码线程异常：" + ex.Message); }
+            catch (Exception ex)
+            {
+                Log.Warn("IpCam", "编码线程异常：" + ex.Message);
+                if (IsCurrentSession(sessionId) && ReferenceEquals(_encoder, encoder))
+                    FailSession(sessionId, L10n.T("编码线程异常：") + ex.Message);
+            }
         }
 
         /// <summary>
@@ -1222,7 +1630,11 @@ namespace AhoChatA
 
             try
             {
+                int frameSessionId = SessionId;
+                int frameEpoch;
+                lock (_segLock) frameEpoch = _epoch;
                 string head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                            + "X-Epoch: " + frameEpoch + "\r\n"
                             + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
                 var hb = Encoding.ASCII.GetBytes(head);
                 ns.Write(hb, 0, hb.Length);
@@ -1230,7 +1642,8 @@ namespace AhoChatA
                 string init = "{\"codec\":\"" + CodecString() + "\""
                             + ",\"sps\":\"" + Convert.ToBase64String(StripStartCode(_spsAnnexB)) + "\""
                             + ",\"pps\":\"" + Convert.ToBase64String(StripStartCode(_ppsAnnexB)) + "\""
-                            + ",\"w\":" + Width + ",\"h\":" + Height + ",\"fps\":" + Fps + "}\n";
+                            + ",\"w\":" + Width + ",\"h\":" + Height + ",\"fps\":" + Fps
+                            + ",\"epoch\":" + frameEpoch + ",\"sessionId\":" + frameSessionId + "}\n";
                 var ib = Encoding.UTF8.GetBytes(init);
                 ns.Write(ib, 0, ib.Length);
                 ns.Flush();
@@ -1240,8 +1653,16 @@ namespace AhoChatA
                 v.OnCongestion = OnViewerCongestion;
                 // 从下一个关键帧开始发：浏览器 VideoDecoder 没有参考帧会直接报错
                 v.AwaitKey = true;
+                lock (_frameViewers)
+                {
+                    if (!IsCurrentSession(frameSessionId) || frameEpoch != Volatile.Read(ref _epoch))
+                    {
+                        v.Close();
+                        return false;
+                    }
+                    _frameViewers.Add(v);
+                }
                 v.Start();
-                lock (_frameViewers) _frameViewers.Add(v);
                 viewer = v;
                 Log.Warn("IpCam", "WebCodecs 接入：" + RemoteOf(client) + " frames 连接数=" + FrameViewerCount);
                 return true;
@@ -1399,10 +1820,11 @@ namespace AhoChatA
             StreamViewer viewer = null;
             bool isTs = false;
             bool isFrame = false;
+            bool isMjpeg = false;
             try
             {
                 client.ReceiveTimeout = 5000;   // 等请求头，避免空连接长期占线程
-                client.SendTimeout = 6000;      // 单次写超时；超时只丢帧不断线（见 StreamViewer）
+                client.SendTimeout = 6000;      // 单次写超时；可能已写出半包，关闭后由查看端重连（见 StreamViewer）
                 try { client.NoDelay = true; } catch { }
                 try { client.SendBufferSize = 256 * 1024; } catch { }  // 吸收抖动，减少写阻塞
                 string path;
@@ -1480,10 +1902,24 @@ namespace AhoChatA
                     return;
                 }
 
-                // 4b) WebCodecs 低延迟帧通道：不走 MSE 分片，逐帧直推，端到端约 100~200ms。
-                //     注意：三个流式分支必须是互斥的 else-if——否则同一个 socket 会被注册两次，
-                //     两个发送线程互相踩，报 "Cannot access a disposed object" 并立刻掉线。
-                if (route.StartsWith("/frames") || route.StartsWith("/wc"))
+                // JPEG 兼容流按需启用，防止无观众时占用摄像头并发输出能力。
+                if (route.StartsWith("/mjpeg"))
+                {
+                    if (!EnsureMjpegReader()) { WriteText(ns, 503, "mjpeg not supported"); return; }
+                    string header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                                  + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+                    byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+                    ns.Write(headerBytes, 0, headerBytes.Length);
+                    ns.Flush();
+                    var mj = new StreamViewer(client, ns, 2, 2L * 1024 * 1024, RemoteOf(client));
+                    mj.OnCongestion = OnViewerCongestion;
+                    mj.Start();
+                    lock (_mjpegViewers) _mjpegViewers.Add(mj);
+                    viewer = mj;
+                    isMjpeg = true;
+                }
+                // WebCodecs 低延迟通道：不走 MSE 分片，逐帧直推。
+                else if (route.StartsWith("/frames") || route.StartsWith("/wc"))
                 {
                     StreamViewer fv;
                     if (HandleFrameChannel(client, ns, out fv))
@@ -1546,11 +1982,13 @@ namespace AhoChatA
                 {
                     if (isTs) lock (_tsViewers) _tsViewers.Remove(viewer);
                     else if (isFrame) lock (_frameViewers) _frameViewers.Remove(viewer);
+                    else if (isMjpeg) lock (_mjpegViewers) _mjpegViewers.Remove(viewer);
                     else lock (_viewers) _viewers.Remove(viewer);
 
                     if (viewer.DroppedFrames > 0)
                         Log.Warn("IpCam", "查看端结束：" + viewer.Remote + " 丢帧=" + viewer.DroppedFrames + " 已发=" + viewer.SentFrames);
                     try { viewer.Close(); } catch { }
+                    if (isMjpeg) ReleaseMjpegReaderIfUnused();
                 }
                 GracefulClose(client);
             }
@@ -1651,43 +2089,39 @@ namespace AhoChatA
             }
         }
 
-        private void AddMp4Sample(byte[] avcc, bool isKey)
+        private void AddMp4Sample(byte[] avcc, bool isKey, long presentationTimeUs)
         {
             lock (_segLock)
             {
-                // 每个分片都以关键帧开头：来了关键帧且已有数据，就把上一段吐出去
-                if (isKey && _segSamples.Count > 0) FlushSegmentLocked();
-                _segSamples.Add(avcc);
-                // 安全上限：万一关键帧间隔异常长，也别无限攒
-                if (_segSamples.Count >= Math.Max(4, Fps * 3)) FlushSegmentLocked();
+                // 下一关键帧的真实 PTS 同时给上一片尾帧定时长；静止屏幕不能按帧数压缩时间。
+                if (isKey && _segSamples.Count > 0) FlushSegmentLocked(presentationTimeUs);
+                int duration = Math.Max(1, Mp4Muxer.Timescale / Math.Max(1, Fps));
+                if (!_segSamples.TryAddSample(avcc, isKey, presentationTimeUs, duration)) return;
+                // 安全上限：万一关键帧间隔异常长，也别无限攒；下一段重新等真实 IDR。
+                if (_segSamples.Count >= Math.Max(4, Fps * 3)) FlushSegmentLocked(null);
             }
         }
 
-        private void FlushSegmentLocked()
+        private void FlushSegmentLocked(long? nextPresentationTimeUs)
         {
             if (_segSamples.Count == 0) return;
-            int dur = Math.Max(1, 90000 / Math.Max(1, Fps));
+            int duration = Math.Max(1, Mp4Muxer.Timescale / Math.Max(1, Fps));
             uint idx = _segSeq + 1;
             byte[] data;
-            try
-            {
-                data = Mp4Muxer.BuildSegment(_segSamples, dur, _segBaseDecode, idx);
-            }
+            try { data = _segSamples.BuildSegment(duration, nextPresentationTimeUs, idx); }
             catch (Exception ex)
             {
                 Log.Warn("IpCam", "生成分片失败：" + ex.Message);
-                _segSamples.Clear();
+                FailSession(SessionId, L10n.T("生成分片失败：") + ex.Message);
                 return;
             }
             if (data != null)
             {
-                _segBaseDecode += (long)_segSamples.Count * dur;
                 _segSeq = idx;
                 _segments.Add(new Mp4Segment { Index = idx, Data = data });
                 while (_segments.Count > SegKeep) _segments.RemoveAt(0);
                 Monitor.PulseAll(_segLock);
             }
-            _segSamples.Clear();
         }
 
         private void ResetStreams()
@@ -1695,8 +2129,7 @@ namespace AhoChatA
             lock (_segLock)
             {
                 _segments.Clear();
-                _segSamples.Clear();
-                _segBaseDecode = 0;
+                _segSamples.Reset();
                 _segSeq = 0;
                 _initMp4 = null;
                 Monitor.PulseAll(_segLock);
@@ -1781,43 +2214,11 @@ namespace AhoChatA
         /// <param name="maxShort">画质上限的短边像素（摄像头=用户选的 720/1080；屏幕=用户选的短边上限）</param>
         private void BuildLadder(int capW, int capH, int capBr, int maxShort)
         {
-            int srcShort = Math.Min(capW, capH);
-            int capShort = maxShort > 0 ? Math.Min(maxShort, srcShort) : srcShort;
-            if (capShort < 64) capShort = srcShort;
-
-            // 短边阶梯：前两档同分辨率（只降码率，最轻量的降级），后面逐级降分辨率
-            int[] shorts = capShort >= 1000
-                ? new[] { capShort, capShort, 720, 540, 360 }
-                : new[] { capShort, capShort, 540, 360, 272 };
-            double[] brRatio = { 1.0, 0.62, 0.40, 0.225, 0.135 };
-
-            var l = new List<int[]>();
-            var seen = new HashSet<string>();
-            for (int i = 0; i < shorts.Length; i++)
-            {
-                int[] wh = ScaleToShort(capW, capH, srcShort, Math.Min(shorts[i], srcShort));
-                int br = Math.Max(200000, (int)(capBr * brRatio[i]));
-                string key = wh[0] + "x" + wh[1] + "@" + br;
-                if (!seen.Add(key)) continue;   // 采集源本身就很小的时候避免重复档位
-                l.Add(new[] { wh[0], wh[1], br });
-            }
-
-            lock (_lock) { _rungs = l.ToArray(); _rung = 0; }
+            var ladder = VideoSizePolicy.BuildLadder(capW, capH, capBr, maxShort);
+            lock (_lock) { _rungs = ladder; _rung = 0; }
             Log.Warn("IpCam", "画质阶梯：" + string.Join(" | ",
-                l.ConvertAll(x => x[0] + "x" + x[1] + "@" + (x[2] / 1000) + "k").ToArray()));
+                Array.ConvertAll(ladder, x => x[0] + "x" + x[1] + "@" + (x[2] / 1000) + "k")));
         }
-
-        /// <summary>按短边目标等比缩放，保持宽高比（中间档按 16 对齐，编码器兼容性最好）。</summary>
-        private static int[] ScaleToShort(int capW, int capH, int srcShort, int target)
-        {
-            if (target >= srcShort) return new[] { Even(capW), Even(capH) };
-            double k = (double)target / srcShort;
-            return new[] { Align16((int)Math.Round(capW * k)), Align16((int)Math.Round(capH * k)) };
-        }
-
-        private static int Even(int v) { v &= ~1; return v < 16 ? 16 : v; }
-
-        private static int Align16(int v) { v = (v + 8) / 16 * 16; return v < 64 ? 64 : v; }
 
         /// <summary>读取当前档位的 宽/高/码率。</summary>
         private void CurrentRung(out int w, out int h, out int br)
@@ -1853,7 +2254,9 @@ namespace AhoChatA
 
                     int drops = Interlocked.Exchange(ref _dropSignals, 0);
                     int stalls = Interlocked.Exchange(ref _stallSignals, 0);
-                    if (ViewerCount == 0) { _abrScore = 0; continue; }
+                    // MSE 分片客户端每次请求都是短连接，不在 viewer 列表常驻；浏览器上报的
+                    // stall 是其仍在观看的直接信号，不能被“当前无持久连接”条件丢弃。
+                    if (ViewerCount == 0 && stalls == 0) { _abrScore = 0; continue; }
 
                     bool congested = drops > 0 || stalls > 0;
                     if (congested) _abrScore = Math.Min(_abrScore + 2, 8);
@@ -1947,12 +2350,25 @@ namespace AhoChatA
                 Log.Warn("IpCam", "切换分辨率 " + pw + "x" + ph + " → " + w + "x" + h + " @" + (br / 1000) + "kbps");
 
                 bool screen = Source == ShareSource.Screen;
+                if (screen)
+                {
+                    try
+                    {
+                        if (_vd == null) throw new InvalidOperationException("VirtualDisplay missing");
+                        _vd.Surface = null;
+                    }
+                    catch (Exception ex)
+                    {
+                        LastError = L10n.T("屏幕采集已失效，请重新授权：") + ex.Message;
+                        ReportError(LastError);
+                        Stop();
+                        return false;
+                    }
+                }
                 if (!screen)
                 {
                     // 摄像头：停掉旧会话，稍后重建（不涉及 VirtualDisplay）。
-                    try { _camSession?.StopRepeating(); } catch { }
-                    try { _camSession?.Close(); } catch { }
-                    _camSession = null;
+                    CloseCameraSession();
                 }
                 // 【为什么 · 对齐 ScreenStream】屏幕共享绝不 Release + 重建 VirtualDisplay：
                 // 旧代码在这里直接 Release，既让已连接客户端瞬断，也浪费一次性授权 token。
@@ -1990,12 +2406,21 @@ namespace AhoChatA
                 {
                     _initMp4 = null;
                     _segments.Clear();
-                    _segSamples.Clear();
-                    _segBaseDecode = 0;
+                    _segSamples.Reset();
                     _segSeq = 0;
                     _epoch++;
                     Monitor.PulseAll(_segLock);
                 }
+
+                // /frames 的 SPS/PPS 只在连接开头发送一次。编码器代次改变后必须重连，
+                // 否则旧解码器会把新分辨率帧按旧参数解析，摄像头和屏幕都可能黑屏。
+                List<StreamViewer> oldFrameViewers;
+                lock (_frameViewers)
+                {
+                    oldFrameViewers = new List<StreamViewer>(_frameViewers);
+                    _frameViewers.Clear();
+                }
+                foreach (var viewer in oldFrameViewers) viewer.Close();
 
                 bool started;
                 if (screen)
@@ -2003,17 +2428,7 @@ namespace AhoChatA
                     // 只换 Surface/Resize，正常情况下不重建 VirtualDisplay（对齐 ScreenStream）。
                     started = RebindVirtualDisplaySurface();
                     if (!started)
-                    {
-                        // 换 Surface 失败（属性不被支持 / VD 意外不存在）：先 Release 旧 VD，
-                        // 再复用同一个 MediaProjection 重建。注意 createVirtualDisplay 可以
-                        // 对同一个 _mp 重复调用，一次性授权 token 只在 GetMediaProjection 时消耗，
-                        // 所以这里不会重新弹授权框；总比让画面永久黑屏好。
-                        try { _vd?.Release(); } catch { }
-                        _vd = null;
-                        started = CreateVirtualDisplay();
-                        if (!started) { try { Thread.Sleep(200); } catch { } started = CreateVirtualDisplay(); }
-                    }
-                    if (!started) Log.Warn("IpCam", "虚拟显示换 Surface 失败：" + (LastError ?? "未知"));
+                        LastError = L10n.T("屏幕采集已失效，请重新授权");
                 }
                 else
                 {
@@ -2025,7 +2440,14 @@ namespace AhoChatA
                         started = CreateSessionInternal(5000);
                     }
                 }
-                if (!started) Log.Warn("IpCam", "新分辨率会话未确认：" + (LastError ?? "超时"));
+                if (!started)
+                {
+                    LastError = LastError ?? L10n.T("采集会话重建失败");
+                    Log.Warn("IpCam", "新分辨率会话未确认：" + LastError);
+                    ReportError(LastError);
+                    Stop();
+                    return false;
+                }
 
                 _encoderThread = new Thread(EncoderLoop) { IsBackground = true };
                 _encoderThread.Start();
@@ -2072,13 +2494,17 @@ namespace AhoChatA
                 rungCount = _rungs == null ? 1 : _rungs.Length;
                 rungDesc = Width + "x" + Height + "@" + Bitrate;
             }
+            long lastFrame = Interlocked.Read(ref _lastFrameUtcTicks);
+            long lastFrameAge = lastFrame == 0 ? -1 : Math.Max(0, (DateTime.UtcNow.Ticks - lastFrame) / TimeSpan.TicksPerMillisecond);
             return "{\"name\":\"" + JsonEsc(DeviceStatus.DeviceName) + "\",\"ip\":\"" + DeviceStatus.Ip
-                + "\",\"width\":" + Width + ",\"height\":" + Height + ",\"fps\":" + Fps
+                + "\",\"hasFrame\":" + (HasFrame ? "true" : "false") + ",\"lastFrameAgeMs\":" + lastFrameAge
+                + ",\"width\":" + Width + ",\"height\":" + Height + ",\"fps\":" + Fps
                 + ",\"bitrate\":" + Bitrate + ",\"rotation\":" + Rotation + ",\"front\":" + (Front ? "true" : "false")
                 + ",\"source\":\"" + (Source == ShareSource.Screen ? "screen" : "camera") + "\""
                 + ",\"uptimeSec\":" + up + ",\"viewers\":" + ViewerCount
                 + ",\"codec\":\"" + CodecString() + "\""
-                + ",\"epoch\":" + ep + ",\"rung\":" + rung + ",\"rungCount\":" + rungCount
+                + ",\"epoch\":" + ep + ",\"sessionId\":" + SessionId
+                + ",\"rung\":" + rung + ",\"rungCount\":" + rungCount
                 + ",\"current\":\"" + rungDesc + "\""
                 + ",\"adaptive\":" + ((_rungs != null && _rungs.Length > 1) ? "true" : "false")
                 + ",\"switchCount\":" + Interlocked.Read(ref _rungSwitches)
@@ -2136,6 +2562,23 @@ namespace AhoChatA
         }
 
         /* ===================== UDP 信标 ===================== */
+
+        /// <summary>显式通知局域网观看端共享已结束；发现端仍以信标超时作为兜底。</summary>
+        private void SendStopBeacon()
+        {
+            try
+            {
+                using (var socket = new UdpClient())
+                {
+                    socket.EnableBroadcast = true;
+                    string message = "LANCAM-STOP|" + DeviceStatus.Ip + "|" + UsedHttpPort + "|" + DeviceStatus.DeviceName;
+                    byte[] payload = Encoding.UTF8.GetBytes(message);
+                    socket.Send(payload, payload.Length, "255.255.255.255", BeaconPort);
+                    Log.Warn("IpCam", "已广播停止事件：" + message);
+                }
+            }
+            catch (Exception ex) { Log.Warn("IpCam", "停止信标发送失败：" + ex.Message); }
+        }
 
         private void StartBeacon()
         {
@@ -2397,13 +2840,13 @@ namespace AhoChatA
     internal sealed class CameraStateCallback : CameraDevice.StateCallback
     {
         private readonly Action<CameraDevice> _opened;
-        private readonly Action _disc;
-        private readonly Action<CameraError> _err;
-        public CameraStateCallback(Action<CameraDevice> opened, Action disc, Action<CameraError> err)
+        private readonly Action<CameraDevice> _disc;
+        private readonly Action<CameraDevice, CameraError> _err;
+        public CameraStateCallback(Action<CameraDevice> opened, Action<CameraDevice> disc, Action<CameraDevice, CameraError> err)
         { _opened = opened; _disc = disc; _err = err; }
         public override void OnOpened(CameraDevice camera) => _opened?.Invoke(camera);
-        public override void OnDisconnected(CameraDevice camera) => _disc?.Invoke();
-        public override void OnError(CameraDevice camera, CameraError error) => _err?.Invoke(error);
+        public override void OnDisconnected(CameraDevice camera) => _disc?.Invoke(camera);
+        public override void OnError(CameraDevice camera, CameraError error) => _err?.Invoke(camera, error);
     }
 
     internal sealed class SessionStateCallback : CameraCaptureSession.StateCallback
@@ -2423,19 +2866,20 @@ namespace AhoChatA
     {
         private readonly IpCameraServer _srv;
         public ProjectionStopCallback(IpCameraServer srv) { _srv = srv; }
-        public override void OnStop() { try { _srv.OnProjectionStopped(); } catch { } }
+        public override void OnStop() { try { _srv.OnProjectionStopped(this); } catch { } }
     }
 
     /// <summary>监听屏幕旋转/尺寸变化，让共享画面跟着转正（否则手机横过来后画面会被压扁）。</summary>
     internal sealed class ScreenDisplayListener : Java.Lang.Object, DisplayManager.IDisplayListener
     {
         private readonly IpCameraServer _srv;
-        public ScreenDisplayListener(IpCameraServer srv) { _srv = srv; }
+        private readonly int _sessionId;
+        public ScreenDisplayListener(IpCameraServer srv, int sessionId) { _srv = srv; _sessionId = sessionId; }
         public void OnDisplayAdded(int displayId) { }
         public void OnDisplayRemoved(int displayId) { }
         public void OnDisplayChanged(int displayId)
         {
-            try { _srv.OnDisplayChanged(displayId); } catch { }
+            try { _srv.OnDisplayChanged(displayId, _sessionId); } catch { }
         }
     }
 }

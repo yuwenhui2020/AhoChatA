@@ -273,17 +273,16 @@ namespace AhoChatA
             _batchBar.Visibility = ViewStates.Gone;
             root.AddView(_batchBar);
 
-            // 限速/设置行（可折叠）
+            // 限速/设置行（默认收起，由顶栏「设置」展开）
             _speedLimitRow = BuildSpeedLimitRow();
+            _speedLimitRow.Visibility = ViewStates.Gone;
             root.AddView(_speedLimitRow);
 
             // 说明提示
             var hint = new TextView(this)
             {
-                Text = L10n.T("支持：HTTP/HTTPS 直链、m3u8 视频流、在线音乐、在线视频、小说章节。\n") +
-                       L10n.T("点「＋ 新建」粘贴链接，支持 AES-128 解密、断点续传、多线程分片、后台下载。\n") +
-                       L10n.T("文件默认保存到应用专属 Download/Mchat 目录；可在设置中自定义保存位置。\n") +
-                       L10n.T("长按任务卡片进入选择模式，支持批量取消/重试/删除；完成后可自动打开或解压。"),
+                Text = L10n.T("点「＋ 新建」粘贴链接。支持直链、m3u8、音乐、视频和小说。\n", "Tap + to add a link. Direct files, m3u8, music, video and novels are supported.\n")
+                     + L10n.T("长按任务可批量管理，更多选项在右上角。", "Long press a task for batch actions. More options are at the top right."),
                 TextSize = 12
             };
             hint.SetTextColor(TextSub);
@@ -298,7 +297,7 @@ namespace AhoChatA
 
             _empty = new TextView(this)
             {
-                Text = L10n.T("暂无下载任务。点「＋ 新建」粘贴直链或 m3u8，或在浏览器中下载文件。"),
+                Text = L10n.T("暂无任务。点「＋ 新建」添加链接。", "No tasks yet. Tap + to add a link."),
                 TextSize = 13
             };
             _empty.SetTextColor(TextSub);
@@ -353,6 +352,18 @@ namespace AhoChatA
             create.SetMinimumHeight(Dp(44));
             create.Click += (s, e) => ShowNewTask();
             bar.AddView(create);
+
+            var settings = new TextView(this) { Text = L10n.T("设置", "Settings"), TextSize = 14, Gravity = GravityFlags.Center };
+            settings.SetTextColor(Accent);
+            settings.SetPadding(Dp(8), 0, Dp(8), 0);
+            settings.SetMinimumHeight(Dp(44));
+            settings.Click += (s, e) =>
+            {
+                bool show = _speedLimitRow.Visibility != ViewStates.Visible;
+                _speedLimitRow.Visibility = show ? ViewStates.Visible : ViewStates.Gone;
+                settings.Text = show ? L10n.T("收起", "Hide") : L10n.T("设置", "Settings");
+            };
+            bar.AddView(settings);
 
             var more = new TextView(this) { Text = "⋮", TextSize = 24, Gravity = GravityFlags.Center };
             more.SetTextColor(TextSub);
@@ -577,7 +588,7 @@ namespace AhoChatA
             key.Hint = L10n.T("32 位十六进制 / Base64 / Key 的 HTTP(S) 地址");
             var note = new TextView(this)
             {
-                Text = L10n.T("会自动检查 m3u8 的 EXT-X-KEY；留空时读取清单中的 Key 地址。支持 AES-128，检测到 SAMPLE-AES / DRM 时会明确提示。TS 分片合并为单个 .ts 文件。"),
+                Text = L10n.T("留空会读取 m3u8 里的 Key。支持 AES-128，遇到 DRM 会提示。", "Leave blank to read the key from the m3u8. AES-128 is supported and DRM is reported."),
                 TextSize = 12
             };
             note.SetTextColor(TextSub);
@@ -719,7 +730,7 @@ namespace AhoChatA
             {
                 _empty.Visibility = ViewStates.Visible;
                 _empty.Text = _currentCategory == 0 
-                    ? L10n.T("暂无下载任务。点「＋ 新建」粘贴直链或 m3u8，或在浏览器中下载文件。")
+                    ? L10n.T("暂无任务。点「＋ 新建」添加链接。", "No tasks yet. Tap + to add a link.")
                     : $"暂无 {Categories[_currentCategory]} 类任务。";
             }
             else
@@ -880,10 +891,13 @@ namespace AhoChatA
                 pTxt.SetTextColor(TextSub);
                 pTxt.LayoutParameters = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f);
                 pTxt.SetLineSpacing(0, 1.25f);
+                // 路径可能很长：单行省略，避免换行把同排操作按钮挤走
+                pTxt.SetMaxLines(1);
+                pTxt.Ellipsize = Android.Text.TextUtils.TruncateAt.End;
                 pRow.AddView(pTxt);
                 var copy = new TextView(this) { Text = L10n.T("复制"), TextSize = 13, Gravity = GravityFlags.Center };
                 copy.SetTextColor(Accent);
-                copy.SetPadding(Dp(10), Dp(6), Dp(4), Dp(6));
+                copy.SetPadding(Dp(12), Dp(6), Dp(4), Dp(6));
                 var p = path;
                 copy.Click += (s, e) => CopyPath(p);
                 pRow.AddView(copy);

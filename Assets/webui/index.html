@@ -41,6 +41,7 @@
             <div id="peerStatus" class="subtitle">正在连接…</div>
         </div>
         <button id="btnQaul" class="qaul-badge" title="qaul 网络节点">qaul —</button>
+        <button id="btnRelay" class="relay-badge" title="网络中转">中转 —</button>
         <button id="btnIdentity" class="icon-btn" aria-label="身份"><span data-ico="key"></span></button>
         <button id="btnTools" class="icon-btn" aria-label="工具"><span data-ico="tools"></span></button>
         <a href="/reader" class="topbar-link" aria-label="阅读"><span data-ico="book"></span></a>
@@ -162,6 +163,13 @@
                     <span class="lc-tools-kv"><span>双通道</span><b id="dualState">—</b></span>
                     <button id="dualToggle" class="lc-tools-btn">切换</button>
                 </div>
+                <div class="lc-tools-sub">中转站</div>
+                <div id="relayStatus" class="lc-tools-list"></div>
+                <div class="lc-tools-row">
+                    <input id="relayInput" class="lc-tools-input" placeholder="http://地址（默认 7790）或 IP:端口">
+                    <button id="relayAdd" class="lc-tools-btn">添加</button>
+                </div>
+                <div class="lc-tools-hint">http(s) 地址走 HTTP 中转，默认 7790 端口。不带前缀走 TCP。</div>
             </section>
         </div>
     </div>

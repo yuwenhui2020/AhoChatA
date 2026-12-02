@@ -166,19 +166,26 @@ namespace AhoChatA
             try
             {
                 _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                _socket.SendTimeout = 10000;
+                _socket.ReceiveTimeout = 15000;
                 _socket.Connect(new IPEndPoint(IPAddress.Parse(_ip), _port));
                 var ns = new NetworkStream(_socket, true);
 
-                // 发送 HTTP GET（显式要裸流：根路径 "/" 现在是给浏览器看的播放页）
-                string req = "GET /stream.h264 HTTP/1.1\r\nHost: " + _ip + "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                // 统一流路由，兼容统一网关及独立相机服务。
+                string req = "GET " + CameraStreamHttp.StreamPath + " HTTP/1.1\r\nHost: " + _ip + "\r\nAccept: video/h264\r\nConnection: close\r\n\r\n";
                 var rb = Encoding.ASCII.GetBytes(req);
                 ns.Write(rb, 0, rb.Length);
 
-                // 读响应头直到 \r\n\r\n
-                if (!ReadHeaders(ns))
+                CameraStreamHttp.ResponseResult response = CameraStreamHttp.ReadResponse(ns);
+                if (!response.IsSuccess)
                 {
-                    RunOnUiThread(() => L10n.Toast(this, L10n.T("连接失败：服务未提供视频流"), ToastLength.Short).Show());
-                    Finish();
+                    string message = response.Error ?? L10n.T("服务未提供 H.264 视频流。");
+                    if (response.RequiresAuthorization)
+                    {
+                        message += "\n" + L10n.T("请先在浏览器打开：") + "http://" + _ip + ":" + _port + "/cam\n"
+                            + L10n.T("完成口令/OTP授权后返回重试。");
+                    }
+                    ShowConnectionFailure(message);
                     return;
                 }
 
@@ -225,45 +232,42 @@ namespace AhoChatA
                         if (decoderReady) FeedDecoder(nal);
                     }
                 }
+
+                if (_alive)
+                    ShowConnectionFailure(L10n.T("摄像头视频流已断开，请重新进入查看。"));
             }
             catch (ThreadInterruptedException) { }
             catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
-                RunOnUiThread(() => L10n.Toast(this, L10n.T("查看失败：") + ex.Message, ToastLength.Short).Show());
+                if (_alive) ShowConnectionFailure(L10n.T("查看失败：") + ex.Message);
             }
             finally
             {
                 _alive = false;
+                try { _socket?.Close(); } catch { }
             }
         }
 
-        private bool ReadHeaders(NetworkStream ns)
+        private void ShowConnectionFailure(string message)
         {
-            var sb = new StringBuilder();
-            byte[] b = new byte[1];
-            int total = 0;
             try
             {
-                while (total < 4096)
+                RunOnUiThread(() =>
                 {
-                    int r = ns.Read(b, 0, 1);
-                    if (r <= 0) return false;
-                    sb.Append((char)b[0]);
-                    total++;
-                    if (sb.ToString().EndsWith("\r\n\r\n"))
-                    {
-                        string headers = sb.ToString();
-                        int lineEnd = headers.IndexOf("\r\n", StringComparison.Ordinal);
-                        if (lineEnd <= 0) return false;
-                        string statusLine = headers.Substring(0, lineEnd);
-                        return statusLine.IndexOf(" 200 ", StringComparison.Ordinal) >= 0
-                            || statusLine.EndsWith(" 200", StringComparison.Ordinal);
-                    }
-                }
+                    if (IsFinishing) return;
+                    new AlertDialog.Builder(this)
+                        .SetTitle(L10n.T("连接失败"))
+                        .SetMessage(message)
+                        .SetPositiveButton(L10n.T("确定"), (s, e) => Finish())
+                        .SetCancelable(false)
+                        .Show();
+                });
             }
-            catch { return false; }
-            return false;
+            catch
+            {
+                try { RunOnUiThread(() => Finish()); } catch { }
+            }
         }
 
         private static bool SameNal(byte[] a, byte[] b)

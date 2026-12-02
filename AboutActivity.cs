@@ -81,8 +81,8 @@ namespace AhoChatA
             var intro = new TextView(this)
             {
                 Text = L10n.T(
-                    "AhoChat 是一款基于蓝牙 / Wi-Fi Direct 的自组织网状网络聊天工具，无需互联网即可在附近设备间收发消息、共享文件与影音。内置网页浏览器、影音库、一起听 / 同步听等能力。",
-                    "AhoChat is a mesh-network chat app over Bluetooth / Wi-Fi Direct. Chat, share files and media with nearby devices without the Internet. Built-in browser, media library and synced listening."),
+                    "无网也能聊天。附近设备直连，收发消息、文件和影音。内置浏览器、阅读器和媒体库。",
+                    "Chat with nearby devices without the internet. Share messages, files and media. Browser, reader and media library are built in."),
                 TextSize = IosStyle.BodySize
             };
             intro.SetTextColor(TextMain);
@@ -94,8 +94,8 @@ namespace AhoChatA
             var notice = new TextView(this)
             {
                 Text = L10n.T(
-                    "主要用途：在网络中断地区使用 WLAN Direct 构建对等网络，恢复基础通信功能。禁止将本程序用于煽动任何国家的政治体系。",
-                    "Purpose: rebuild peer-to-peer networks with WLAN Direct in areas without connectivity, restoring basic communications. Never use this app to incite political systems of any country."),
+                    "用于断网环境组网通信。禁止用于煽动任何国家的政治体系。",
+                    "For offline peer-to-peer communication. Never use it to incite political systems."),
                 TextSize = IosStyle.CaptionSize
             };
             notice.SetTextColor(TextSub);
@@ -164,9 +164,9 @@ namespace AhoChatA
         {
             var items = new[]
             {
-                L10n.T("分享安装链接（gh-proxy 加速）", "Share install link (gh-proxy)"),
-                L10n.T("蓝牙 / 外部应用发送安装包", "Send installer via Bluetooth / other apps"),
-                L10n.T("加入局域网文件共享（网页 /file）", "Add to LAN file share (web /file)")
+                L10n.T("分享安装链接", "Share install link"),
+                L10n.T("发送安装包", "Send installer"),
+                L10n.T("加入局域网共享", "Add to LAN share")
             };
             L10n.Dialog(this)
                 .SetTitle(L10n.T("分享本程序", "Share AhoChat"))
@@ -184,7 +184,7 @@ namespace AhoChatA
                             var url = ShareAppHelper.ShareToLan(this);
                             var msg = string.IsNullOrEmpty(url)
                                 ? L10n.T("加入局域网共享失败", "Failed to add to LAN share")
-                                : L10n.T("安装包已加入共享目录，浏览器打开：", "Installer added. Open in browser: ") + url;
+                                : L10n.T("已加入共享，浏览器打开 ", "Added. Open in browser ") + url;
                             L10n.Toast(this, msg, ToastLength.Long).Show();
                             break;
                     }

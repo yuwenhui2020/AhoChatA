@@ -50,7 +50,10 @@ namespace AhoChatA.Downloads
                 {
                     var a = Attributes(line.Substring(line.IndexOf(':') + 1));
                     if (a.ContainsKey("AUDIO") || a.ContainsKey("VIDEO")) throw new NotSupportedException("HLS separate audio/video tracks are not supported.");
-                    bandwidth = a.ContainsKey("BANDWIDTH") ? long.Parse(a["BANDWIDTH"], CultureInfo.InvariantCulture) : 0; pending = true;
+                    // 源站可能返回畸形带宽值；用 TryParse 兜底，避免整个播放列表解析中断
+                    long bw = 0;
+                    if (a.ContainsKey("BANDWIDTH")) long.TryParse(a["BANDWIDTH"], NumberStyles.Integer, CultureInfo.InvariantCulture, out bw);
+                    bandwidth = bw; pending = true;
                 }
                 else if (line.StartsWith("#EXT-X-KEY:"))
                 {
@@ -60,7 +63,12 @@ namespace AhoChatA.Downloads
                     if (!a.ContainsKey("URI")) throw new FormatException("AES-128 key URI is missing.");
                     key = new HlsKey { Uri = Resolve(finalUri, a["URI"]), IV = a.ContainsKey("IV") ? ParseIV(a["IV"]) : null }; p.Encrypted = true;
                 }
-                else if (line.StartsWith("#EXT-X-MEDIA-SEQUENCE:")) sequence = ulong.Parse(line.Substring(line.IndexOf(':') + 1), CultureInfo.InvariantCulture);
+                else if (line.StartsWith("#EXT-X-MEDIA-SEQUENCE:"))
+                {
+                    ulong seq;
+                    if (!ulong.TryParse(line.Substring(line.IndexOf(':') + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out seq)) seq = 0;
+                    sequence = seq;
+                }
                 else if (line == "#EXT-X-ENDLIST") end = true;
                 else if (line.StartsWith("#EXT-X-BYTERANGE") || line.StartsWith("#EXT-X-DISCONTINUITY") || line.StartsWith("#EXT-X-GAP") || line.StartsWith("#EXT-X-PART") || line.StartsWith("#EXT-X-SKIP")) throw new NotSupportedException("HLS byte ranges, discontinuities, gaps and partial/delta playlists are not supported.");
                 else if (line.StartsWith("#EXT-X-SESSION-KEY:")) throw new NotSupportedException("HLS session encryption is not supported.");

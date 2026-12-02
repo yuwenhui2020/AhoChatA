@@ -248,7 +248,7 @@ namespace AhoChatA
             card.AddView(row);
             var tip = new TextView(this)
             {
-                Text = L10n.T("路径：设置 → 无障碍 → 已下载的服务 → AhoChat 远程输入。开启后本页无需重启即可生效。"),
+                Text = L10n.T("在「设置 → 无障碍 → 已下载的服务」里开启 AhoChat 远程输入。本页无需重启。", "Enable AhoChat Remote Input under Settings, Accessibility, Downloaded services. No restart needed."),
                 TextSize = IosStyle.CaptionSize
             };
             tip.SetTextColor(new Color(IosStyle.Secondary));
@@ -276,7 +276,7 @@ namespace AhoChatA
             sendFileBtn.Click += (s, e) => PickAndSendFile();
             box.AddView(sendFileBtn);
 
-            var tip = new TextView(this) { Text = L10n.T("电脑上会弹窗询问是否接收；接收后文件落在电脑“下载”文件夹。"), TextSize = IosStyle.CaptionSize };
+            var tip = new TextView(this) { Text = L10n.T("电脑会询问是否接收。接收后文件存到下载文件夹。", "The computer asks to accept. Accepted files go to Downloads."), TextSize = IosStyle.CaptionSize };
             tip.SetTextColor(new Color(IosStyle.Secondary));
             tip.SetPadding(0, Dp(8), 0, 0);
             box.AddView(tip);
@@ -429,10 +429,10 @@ namespace AhoChatA
             var card = Card_(parent, L10n.T("怎么被控"));
             var t = new TextView(this)
             {
-                Text = L10n.T("电脑端（AhoChat）：设备页会把这台手机列为「可远控」，点「远程控制」输入设备码与连接密码即可。\n\n")
-                     + L10n.T("另一台手机（AhoChat）：远控页「可被远控的设备」里会直接出现本机。\n\n")
-                     + L10n.T("网页端：打开电脑上的 web 页面，在「远程设备」里填本机 IP + 端口 + 设备码 + 密码。\n\n")
-                     + L10n.T("安全：连接全程加密（临时 X25519 握手）；本页与通知栏随时可停止被控。"),
+                Text = L10n.T("在电脑设备页点「远程控制」，输入设备码和密码。\n", "On a computer, tap Remote Control in Devices and enter the code and password.\n")
+                     + L10n.T("另一台手机可在远控页找到本机。\n", "Another phone can find this device on the remote page.\n")
+                     + L10n.T("网页端填本机 IP、端口、设备码和密码。\n", "On the web page, enter this device's IP, port, code and password.\n")
+                     + L10n.T("连接全程加密。本页和通知栏都能随时停止被控。", "The connection is encrypted. You can stop it here or from the notification."),
                 TextSize = IosStyle.CaptionSize
             };
             t.SetTextColor(new Color(IosStyle.Secondary));

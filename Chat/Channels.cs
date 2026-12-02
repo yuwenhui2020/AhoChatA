@@ -22,6 +22,8 @@ namespace AhoChatA
         public const string Bitchat = "bitchat";
         public const string P2p = "p2p";
         public const string Lan = "lan";
+        /// <summary>经 http(s) 中转站收到的帧（不是本地局域网设备）。</summary>
+        public const string Relay = "relay";
 
         /// <summary>
         /// 频道可选的接入方式。
@@ -51,6 +53,7 @@ namespace AhoChatA
                 case Bitchat: return "蓝牙（近场）";
                 case P2p: return "WLAN Direct（点对点直连）";
                 case Lan: return "局域网（同一 Wi-Fi）";
+                case Relay: return L10n.T("HTTP 中转", "HTTP relay");
                 default: return link;
             }
         }
@@ -63,13 +66,14 @@ namespace AhoChatA
                 case Bitchat: return "蓝牙";
                 case P2p: return "WLAN Direct";
                 case Lan: return "局域网";
+                case Relay: return L10n.T("中转", "Relay");
                 default: return link;
             }
         }
 
         public static bool IsKnown(string link)
         {
-            return link == Qaul || link == Bitchat || link == P2p || link == Lan;
+            return link == Qaul || link == Bitchat || link == P2p || link == Lan || link == Relay;
         }
     }
 

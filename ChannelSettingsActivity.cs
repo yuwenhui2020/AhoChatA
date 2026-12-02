@@ -63,13 +63,16 @@ namespace AhoChatA
             RefreshInfo();
             RefreshPeers();
 
+            // 该页每次刷新都会重建信息行与设备行的全部 View。2 秒一次太密，
+            // 停留在此页时会持续触发 measure/layout 造成掉帧。放宽到 5 秒，
+            // 连接信息本身变化也不快，肉眼无差别，重建成本下降一半以上。
             _timer = new Timer(_ => RunOnUiThread(() =>
             {
                 if (_destroyed || IsFinishing) return;
                 RefreshInfo();
                 RefreshPeers();
                 if (ThemeManager.IsNight(this)) ApplyThemeLive();
-            }), null, 2000, 2000);
+            }), null, 5000, 5000);
         }
 
         protected override void OnDestroy()
@@ -125,31 +128,19 @@ namespace AhoChatA
             var body = new LinearLayout(this) { Orientation = Orientation.Vertical };
             body.SetPadding(SDp(IosStyle.PageInset), SDp(10), SDp(IosStyle.PageInset), SDp(12));
 
-            // 本机连接信息
-            body.AddView(SectionTitle(L10n.T("本机连接信息")));
-            _infoBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            var infoCard = Card(_infoBox);
-            body.AddView(infoCard);
-
-            // 渠道实时状态（收/发/中继/丢弃 + 最近活动）——每条链路一行，2 秒刷新
-            body.AddView(SectionTitle(L10n.T("渠道实时状态")));
-            _healthBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
-            var healthCard = Card(_healthBox);
-            body.AddView(healthCard);
-
-            // 渠道开关
+            // 渠道开关放在最前，打开页面先看到能操作的项目
             body.AddView(SectionTitle(L10n.T("通信渠道")));
             var swBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
             var swCard = Card(swBox);
 
             _swLan = AddSwitch(swBox, L10n.T("局域网（IP直连）"),
-                L10n.T("同一 Wi-Fi 下设备之间直接收发，不经过任何中继（最快）"), true);
+                L10n.T("同一 Wi-Fi 直连，速度最快", "Direct over Wi-Fi, fastest"), true);
             _swQaul = AddSwitch(swBox, L10n.T("加密网络（中继）"),
-                L10n.T("主要用于公网/跨网通信：经公共节点中继，即使不在同一网络也能互通"), true);
+                L10n.T("跨网时经公共节点中继", "Relayed across networks"), true);
             _swP2p = AddSwitch(swBox, L10n.T("WLAN Direct（点对点直连）"),
-                L10n.T("没有路由器时设备之间点对点直连（部分机型需系统支持）"), false);
+                L10n.T("无路由器时点对点直连", "Peer to peer without a router"), false);
             _swBt = AddSwitch(swBox, L10n.T("蓝牙（近场直连）"),
-                L10n.T("本 App 自带的蓝牙通信渠道，无网时近距离互连；仅在本 App 之间使用"), false);
+                L10n.T("无网时近距离互联，仅限本程序", "Nearby link without a network, AhoChat only"), false);
             _btHint = new TextView(this) { Text = "" };
             _btHint.TextSize = IosStyle.CaptionSize;
             _btHint.SetTextColor(SubColor);
@@ -172,11 +163,23 @@ namespace AhoChatA
 
             body.AddView(swCard);
 
+            // 本机连接信息
+            body.AddView(SectionTitle(L10n.T("本机连接信息")));
+            _infoBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            var infoCard = Card(_infoBox);
+            body.AddView(infoCard);
+
+            // 渠道实时状态（收/发/中继/丢弃 + 最近活动）——每条链路一行，2 秒刷新
+            body.AddView(SectionTitle(L10n.T("渠道实时状态")));
+            _healthBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            var healthCard = Card(_healthBox);
+            body.AddView(healthCard);
+
             // 播放分享：控制本机发出的音乐卡片是否附带「一起听」播放列表
             body.AddView(SectionTitle(L10n.T("播放分享")));
             var shareBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
             _swListen = AddSwitch(shareBox, L10n.T("一起听（音乐）"),
-                L10n.T("开启后本机播放音乐时，会自动分享播放列表连同封面/歌词一起发给局域网设备（mesh频道），对方可点卡片加入一起听"), true);
+                L10n.T("播放音乐时分享歌单，对方可加入一起听", "Share the playlist while playing so others can listen along"), true);
             _swListen.CheckedChange += (s, e) =>
             {
                 if (_binding) return;
@@ -195,8 +198,8 @@ namespace AhoChatA
             _peerBox = new LinearLayout(this) { Orientation = Orientation.Vertical };
             body.AddView(Card(_peerBox));
 
-            // 中转站（IPv6 / 自定义端口）
-            body.AddView(SectionTitle(L10n.T("中转站（IPv6 / 自定义端口）")));
+            // 中转站（IPv6 / 自定义端口 / HTTP）
+            body.AddView(SectionTitle(L10n.T("中转站（IPv6 / 自定义端口 / HTTP）")));
             var relayCard = new LinearLayout(this) { Orientation = Orientation.Vertical };
 
             // 本机中转地址：IPv4 / IPv6 各一行，点击复制。
@@ -225,6 +228,15 @@ namespace AhoChatA
             };
             relayCard.AddView(local6);
 
+            // HTTP/HTTPS 中转入口：可被标准 HTTP 代理转发；WebSocket 优先，长轮询兜底。
+            var localHttp = new TextView(this) { TextSize = IosStyle.CaptionSize };
+            localHttp.SetTextColor(TextColor);
+            localHttp.SetPadding(SDp(4), SDp(6), SDp(4), SDp(6));
+            localHttp.SetMinimumHeight(SDp(IosStyle.RowMinHeight));
+            // 复制网关根地址本身（不带 /relay/push），粘贴为中转地址后由传输层自行拼端点。
+            localHttp.Click += (s, e) => CopyToClipboard(WebServer.BaseUrl);
+            relayCard.AddView(localHttp);
+
             var portRow = new TextView(this) { TextSize = IosStyle.CaptionSize };
             portRow.SetMinimumHeight(SDp(IosStyle.RowMinHeight));
             portRow.SetTextColor(SubColor);
@@ -236,7 +248,7 @@ namespace AhoChatA
             var relayList = new LinearLayout(this) { Orientation = Orientation.Vertical };
             relayCard.AddView(relayList);
 
-            var addRelay = new TextView(this) { Text = L10n.T("＋ 添加中转站（粘贴 IP:端口 自动识别）"), TextSize = IosStyle.BodySize };
+            var addRelay = new TextView(this) { Text = L10n.T("＋ 添加中转站（IP:端口 或 http(s) URL）"), TextSize = IosStyle.BodySize };
             addRelay.SetTextColor(AccentColor);
             addRelay.SetMinimumHeight(SDp(IosStyle.RowMinHeight));
             addRelay.SetPadding(SDp(4), SDp(6), SDp(4), SDp(6));
@@ -245,8 +257,9 @@ namespace AhoChatA
 
             var relayNote = new TextView(this)
             {
-                Text = L10n.T("本机中转默认开启：其他设备复制本机地址即可经本机中转联机\n")
-                     + L10n.T("添加中转站时直接粘贴复制来的「IP:端口」即可\n（IPv6 形如 [fd00::1]:45778），可添加多个，断线自动重连。")
+                Text = L10n.T("本机中转默认开启。复制地址给对方即可连通。\n", "Local relay is on. Share the address to connect.\n")
+                     + L10n.T("http(s) 地址走 HTTP 中转，默认 7790 端口。不带前缀走 TCP。可添加多个，断线自动重连。",
+                              "http(s) addresses use HTTP relay on port 7790. Addresses without a prefix use TCP. Add several for automatic reconnect.")
             };
             relayNote.TextSize = IosStyle.CaptionSize;
             relayNote.SetTextColor(SubColor);
@@ -272,6 +285,9 @@ namespace AhoChatA
                         local6.Text = L10n.T("本机IPv6中转地址：\n") + MchatBridge.FormatHostPort(ip6, port);
                         local6.SetTextColor(TextColor);
                     }
+
+                    localHttp.Text = L10n.T("本机HTTP中转地址：\n") + WebServer.BaseUrl;
+                    localHttp.ContentDescription = WebServer.BaseUrl;
 
                     var pref = _bridge.PreferredTcpPort;
                     portRow.Text = L10n.T("监听端口：") + port
@@ -335,9 +351,9 @@ namespace AhoChatA
                     var addr = a;
                     del.Click += (s2, e2) =>
                     {
-                        string hh; int pp;
-                        MchatBridge.ParseHostPort(addr, out hh, out pp);
-                        try { _bridge.RemoveStaticRelay(hh, pp); } catch { }
+                        string hh; int pp; string uu;
+                        MchatBridge.ParseRelayAddress(addr, out hh, out pp, out uu);
+                        try { _bridge.RemoveStaticRelay(addr, pp); } catch { }
                         refreshRelays();
                     };
                     row.AddView(tv);
@@ -364,8 +380,8 @@ namespace AhoChatA
 
             var note = new TextView(this)
             {
-                Text = L10n.T("说明：只要两台设备在同一 Wi-Fi（或其中一台开了热点），打开「局域网直连」就能互相发现，")
-                     + L10n.T("不需要输入 IP。只有在自动发现被路由器隔离（AP 隔离 / 不同网段）时，才需要手动输入对方 IP。")
+                Text = L10n.T("同一 Wi-Fi 或热点会自动发现设备。路由器隔离时才需手动填 IP。",
+                              "Devices on the same Wi-Fi or hotspot are found automatically. Enter an IP only when the router blocks discovery.")
             };
             note.TextSize = IosStyle.CaptionSize;
             note.SetTextColor(SubColor);
@@ -751,7 +767,7 @@ namespace AhoChatA
             var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
             box.SetPadding(SDp(20), SDp(8), SDp(20), 0);
 
-            var input = new EditText(this) { Hint = L10n.T("例如 192.168.1.23:45778 或 [fd00::1]:45778") };
+            var input = new EditText(this) { Hint = L10n.T("例如 http://192.168.1.23（默认 7790）或 192.168.1.23:45778") };
             input.SetSingleLine(true);
             input.SetTextColor(TextColor);
             input.InputType = Android.Text.InputTypes.ClassText | Android.Text.InputTypes.TextVariationUri;
@@ -759,8 +775,8 @@ namespace AhoChatA
 
             var tip = new TextView(this)
             {
-                Text = L10n.T("直接粘贴复制来的地址（IP 与端口连在一起）即可自动识别；IPv6 请用 [地址]:端口。")
-                     + L10n.T("可添加多个中转站，断线自动重连。")
+                Text = L10n.T("http(s) 地址默认 7790 端口，优先 WebSocket，失败改用长轮询。\n不带前缀走 TCP，IPv6 用 [地址]:端口。",
+                              "http(s) uses port 7790. WebSocket is preferred, with long polling as fallback.\nWithout a prefix the address uses TCP. Wrap IPv6 in brackets.")
             };
             tip.TextSize = IosStyle.CaptionSize;
             tip.SetTextColor(SubColor);
@@ -774,16 +790,16 @@ namespace AhoChatA
                 {
                     var raw = (input.Text ?? "").Trim();
                     if (raw.Length == 0) return;
-                    string host; int inlinePort;
-                    if (!MchatBridge.ParseHostPort(raw, out host, out inlinePort) || string.IsNullOrEmpty(host))
+                    string host; int inlinePort; string url;
+                    if (!MchatBridge.ParseRelayAddress(raw, out host, out inlinePort, out url)
+                        || string.IsNullOrEmpty(host))
                     {
-                        L10n.Toast(this, L10n.T("地址格式不对，例如 192.168.1.23:45778"), ToastLength.Short).Show();
+                        L10n.Toast(this, L10n.T("地址格式不对，例如 http://192.168.1.23（默认 7790）或 192.168.1.23:45778"), ToastLength.Short).Show();
                         return;
                     }
-                    int p = inlinePort > 0 ? inlinePort : 45778;
-                    bool ok = _bridge.AddStaticRelay(host, p);
+                    bool ok = _bridge.AddStaticRelay(raw, 0);
                     L10n.Toast(this, ok
-                        ? L10n.T("已添加中转站：") + MchatBridge.FormatHostPort(host, p)
+                        ? L10n.T("已添加中转站：") + raw
                         : L10n.T("地址格式不对"), ToastLength.Short).Show();
                     if (ok)
                     {
@@ -809,8 +825,10 @@ namespace AhoChatA
 
             L10n.Dialog(this)
                 .SetTitle(L10n.T("本机监听端口"))
-                .SetMessage(L10n.T("中转站场景可指定固定端口（需在路由器/防火墙放行）。端口范围 1024-65535。\n")
-                          + "当前实际监听：" + (_bridge != null ? _bridge.LocalTcpPort : 0) + "。修改后重启 App 生效。")
+                .SetMessage(L10n.T("可指定固定端口，需在路由器或防火墙放行。范围 1024 到 65535。\n",
+                                   "Set a fixed port and open it on the router or firewall. Range 1024 to 65535.\n")
+                          + L10n.T("当前监听 ", "Current port ") + (_bridge != null ? _bridge.LocalTcpPort : 0)
+                          + L10n.T("。重启后生效。", ". Takes effect after a restart."))
                 .SetView(input)
                 .SetPositiveButton(L10n.T("保存"), (s, e) =>
                 {

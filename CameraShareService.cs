@@ -25,7 +25,49 @@ namespace AhoChatA
     [Service(Exported = false, Name = "com.ztwl.CameraShareService")]
     public class CameraShareService : Service
     {
+        public const string ActionStart = "com.Ahochat.android.CAMERASHARE_START";
         public const string ActionStop = "com.Ahochat.android.CAMERASHARE_STOP";
+        public const string ExtraRequestId = "request_id";
+        public const string ExtraFront = "front";
+        public const string ExtraWidth = "width";
+        public const string ExtraHeight = "height";
+        public const string ExtraFps = "fps";
+        public const string ExtraBitrate = "bitrate";
+        public const string ExtraRestart = "restart";
+
+        /// <summary>FGS 成功后才启动采集；UI 按 requestId 接收所属请求的异步结果。</summary>
+        public static event Action<long, bool, string> StartResult;
+
+        private static long _nextRequestId;
+        private static readonly object _operationLock = new object();
+        private static CameraShareService _captureOwner;
+        private int _captureSessionId;
+        private int _startPending;
+        private int _stopRequested;
+        private int _stopQueued;
+
+        internal static void CaptureStopped(int sessionId)
+        {
+            // Server.Stop 可能仍持有服务启动所需的锁，不能在回调线程同步等待 operationLock。
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_operationLock)
+                {
+                    var owner = _captureOwner;
+                    if (owner == null || owner._captureSessionId != sessionId) return;
+                    Interlocked.Exchange(ref owner._stopRequested, 1);
+                    new Handler(Looper.MainLooper).Post(() =>
+                    {
+                        if (!ReferenceEquals(_captureOwner, owner)
+                            || owner._captureSessionId != sessionId) return;
+                        owner.ReleaseWakeLock();
+                        try { owner.StopSelf(); } catch { }
+                    });
+                }
+            });
+        }
+
+        public static long CreateRequestId() => Interlocked.Increment(ref _nextRequestId);
 
         private const string ChannelId = "Mchat_camera";
         private const string ChannelName = "摄像头共享";
@@ -43,30 +85,168 @@ namespace AhoChatA
 
         public override StartCommandResult OnStartCommand(Intent intent, StartCommandFlags flags, int startId)
         {
-            if (intent != null && intent.Action == ActionStop)
+            if (intent == null || intent.Action == ActionStop)
             {
-                try { IpCameraServer.Instance.Stop(); } catch { }
-                StopSelf();
+                Interlocked.Exchange(ref _stopRequested, 1);
+                StopCaptureAsync();
+                ReleaseWakeLock();
+                StopSelf(startId);
                 return StartCommandResult.NotSticky;
             }
 
-            // 【为什么】StartForeground 失败不再静默吞掉：明确日志，便于定位
-            // 「后台被回收 / 相机被系统收走」这类「半天出不来画面」的问题。
+            long requestId = GetRequestId(intent);
+            // Android 要求及时进入前台；相机只能在这一步成功后由服务工作线程打开。
             if (!StartForegroundCompat())
-                Log.Error("CameraShare", "前台服务(camera)启动失败，摄像头共享可能被系统回收；请检查 FOREGROUND_SERVICE_CAMERA 权限");
-            ScreenShareSettings.Instance(this).LogEffective("CameraShareService.OnStartCommand");
-            AcquireWakeLock();
-            return StartCommandResult.Sticky;
+            {
+                Interlocked.Exchange(ref _stopRequested, 1);
+                StopCaptureAsync();
+                Report(requestId, false, L10n.T("前台摄像头服务启动失败，请检查系统权限"));
+                ReleaseWakeLock();
+                StopSelf(startId);
+                return StartCommandResult.NotSticky;
+            }
+            if (Volatile.Read(ref _stopRequested) != 0)
+            {
+                Report(requestId, false, L10n.T("摄像头共享正在停止，请稍后重试"));
+                ReleaseWakeLock();
+                StopSelf(startId);
+                return StartCommandResult.NotSticky;
+            }
+            if (Interlocked.CompareExchange(ref _startPending, 1, 0) != 0)
+            {
+                Report(requestId, false, L10n.T("摄像头共享正在启动，请稍后重试"));
+                return StartCommandResult.NotSticky;
+            }
+
+            try
+            {
+                bool front = intent.GetBooleanExtra(ExtraFront, false);
+                bool restart = intent.GetBooleanExtra(ExtraRestart, false);
+                int w = intent.GetIntExtra(ExtraWidth, 1280);
+                int h = intent.GetIntExtra(ExtraHeight, 720);
+                var settings = ScreenShareSettings.Instance(this);
+                int fps = intent.GetIntExtra(ExtraFps, settings.MaxFps);
+                int bitrate = intent.GetIntExtra(ExtraBitrate, 4_000_000);
+                settings.LogEffective("CameraShareService.OnStartCommand");
+                AcquireWakeLock();
+                var ctx = ApplicationContext ?? this;
+                new Thread(() => StartCapture(ctx, requestId, restart, front, w, h, fps, bitrate))
+                { IsBackground = true, Name = "camera-start" }.Start();
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _stopRequested, 1);
+                Interlocked.Exchange(ref _startPending, 0);
+                StopCaptureAsync();
+                Report(requestId, false, ex.Message);
+                ReleaseWakeLock();
+                StopSelf(startId);
+            }
+            return StartCommandResult.NotSticky;
+        }
+
+        private static long GetRequestId(Intent intent)
+        {
+            try { return intent?.GetLongExtra(ExtraRequestId, 0) ?? 0; } catch { return 0; }
+        }
+
+        private void StartCapture(Context ctx, long requestId, bool restart,
+            bool front, int w, int h, int fps, int bitrate)
+        {
+            bool ok = false;
+            string msg = null;
+            int sessionId = 0;
+            lock (_operationLock)
+            {
+                var srv = IpCameraServer.Instance;
+                if (Volatile.Read(ref _stopRequested) == 0)
+                {
+                    try
+                    {
+                        if (_captureOwner != null && _captureOwner != this)
+                            _captureOwner.StopCaptureCore();
+                        if (restart && _captureOwner == this)
+                            StopCaptureCore();
+                        _captureOwner = this;
+                        ok = srv.Start(ctx, front, w, h, fps, bitrate);
+                        if (ok) _captureSessionId = sessionId = srv.SessionId;
+                        else msg = srv.LastError;
+                    }
+                    catch (Exception ex)
+                    {
+                        msg = ex.Message;
+                        Log.Error("CameraShare", "摄像头共享启动异常: " + ex);
+                    }
+                }
+
+                // 通知停止/销毁可在 Start 内部等待 Camera2 时到达；返回后必须再检查并清理。
+                if (Volatile.Read(ref _stopRequested) != 0)
+                {
+                    ok = false;
+                    msg = L10n.T("摄像头共享启动已取消");
+                }
+                else if (ok && (!srv.IsRunning || srv.Source != ShareSource.Camera
+                    || srv.SessionId != sessionId))
+                {
+                    ok = false;
+                    msg = srv.LastError ?? L10n.T("摄像头共享已停止");
+                }
+                if (!ok)
+                {
+                    Interlocked.Exchange(ref _stopRequested, 1);
+                    StopCaptureCore();
+                }
+                Interlocked.Exchange(ref _startPending, 0);
+            }
+
+            // 停止标志不会在同一实例重置；主线程只结束这个已终止的服务实例。
+            new Handler(Looper.MainLooper).Post(() =>
+            {
+                var srv = IpCameraServer.Instance;
+                bool active = ok && Volatile.Read(ref _stopRequested) == 0
+                    && ReferenceEquals(_captureOwner, this) && _captureSessionId == sessionId
+                    && srv.IsRunning && srv.Source == ShareSource.Camera && srv.SessionId == sessionId;
+                if (!active && ok) CaptureStopped(sessionId);
+                Report(requestId, active, active ? msg : (msg ?? L10n.T("摄像头共享已停止")));
+                if (!active && Volatile.Read(ref _stopRequested) != 0)
+                {
+                    ReleaseWakeLock();
+                    try { StopSelf(); } catch { }
+                }
+            });
+        }
+
+        private void StopCaptureAsync()
+        {
+            if (Interlocked.Exchange(ref _stopQueued, 1) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (_operationLock) StopCaptureCore();
+            });
+        }
+
+        // 所有服务实例共用 operationLock；owner 和会话编号都一致才允许清理相机。
+        private void StopCaptureCore()
+        {
+            if (_captureOwner != this) return;
+            try
+            {
+                var srv = IpCameraServer.Instance;
+                if (_captureSessionId != 0 && srv.IsRunning && srv.Source == ShareSource.Camera &&
+                    srv.SessionId == _captureSessionId) srv.Stop();
+            }
+            catch (Exception ex) { Log.Warn("CameraShare", "停止摄像头共享失败: " + ex.Message); }
+            finally
+            {
+                _captureOwner = null;
+                _captureSessionId = 0;
+            }
         }
 
         public override void OnDestroy()
         {
-            try
-            {
-                var srv = IpCameraServer.Instance;
-                if (srv.IsRunning && srv.Source == ShareSource.Camera) srv.Stop();
-            }
-            catch { }
+            Interlocked.Exchange(ref _stopRequested, 1);
+            StopCaptureAsync();
             ReleaseWakeLock();
             try
             {
@@ -75,6 +255,12 @@ namespace AhoChatA
             }
             catch { }
             base.OnDestroy();
+        }
+
+        private static void Report(long requestId, bool ok, string msg)
+        {
+            try { StartResult?.Invoke(requestId, ok, msg); } catch { }
+            Log.Warn("CameraShare", "摄像头共享启动结果 id=" + requestId + " ok=" + ok + " msg=" + (msg ?? ""));
         }
 
         private void EnsureChannel()
@@ -101,7 +287,8 @@ namespace AhoChatA
             try
             {
                 var n = BuildNotification();
-                if (Build.VERSION.SdkInt >= BuildVersionCodes.Q)
+                // camera 前台服务类型从 Android 11（R / API 30）起可用。
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.R)
                     StartForeground(NotificationId, n, ForegroundService.TypeCamera);
                 else
                     StartForeground(NotificationId, n);
@@ -111,7 +298,12 @@ namespace AhoChatA
             catch (Exception ex)
             {
                 Log.Error("CameraShare", "StartForeground 失败: " + ex.Message);
-                try { StartForeground(NotificationId, BuildNotification()); return true; } catch { return false; }
+                // R+ 必须保留 camera 类型；旧系统仍可使用不带类型的重载。
+                if (Build.VERSION.SdkInt < BuildVersionCodes.R)
+                {
+                    try { StartForeground(NotificationId, BuildNotification()); return true; } catch { }
+                }
+                return false;
             }
         }
 

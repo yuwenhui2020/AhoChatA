@@ -153,7 +153,9 @@ namespace AhoChatA
                 // 点通知直接回到被控设置页
                 var pi = PendingIntent.GetActivity(this, 0,
                     new Intent(this, typeof(RemoteHostActivity)).AddFlags(ActivityFlags.SingleTop),
-                    PendingIntentFlags.UpdateCurrent);
+                    Build.VERSION.SdkInt >= BuildVersionCodes.S
+                        ? PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent
+                        : PendingIntentFlags.UpdateCurrent);
                 n.ContentIntent = pi;
 
                 if (Build.VERSION.SdkInt >= BuildVersionCodes.Q)

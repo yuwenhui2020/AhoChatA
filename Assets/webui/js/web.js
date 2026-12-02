@@ -662,6 +662,96 @@
         }).catch(function () { toast('读取身份失败'); });
     }
 
+    /* ---------- 中转站（http(s) WS/长轮询 或 原 TCP） ---------- */
+
+    // 把后端通道模式收敛成一个用于展示的状态：有 http 中转时取最优通道，否则看 tcp。
+    function relayDisplay(st) {
+        var items = (st && st.items) || [];
+        if (!items.length) return { mode: 'off', text: '中转 —', title: '未配置中转站，点此在「工具 → 频道」添加' };
+        var httpItems = items.filter(function (r) { return r.type === 'http'; });
+        var mode = 'tcp';
+        if (httpItems.length) {
+            mode = httpItems.some(function (r) { return r.mode === 'websocket'; }) ? 'websocket'
+                 : httpItems.some(function (r) { return r.mode === 'longpoll'; }) ? 'longpoll' : 'off';
+        }
+        var label = mode === 'websocket' ? 'WS' : mode === 'longpoll' ? '轮询' : mode === 'tcp' ? 'TCP' : '连接中';
+        var lines = items.map(function (r) {
+            var m = r.type === 'http'
+                ? (r.mode === 'websocket' ? 'WebSocket' : r.mode === 'longpoll' ? '长轮询' : '连接中')
+                : 'TCP';
+            return r.address + '  [' + m + ']';
+        });
+        return {
+            mode: mode,
+            text: '中转 ' + label,
+            title: '中转站（' + items.length + '）\n' + lines.join('\n') + '\n本机网关 ' + (st.localHttp || '') + '\n点此在「工具 → 频道」管理'
+        };
+    }
+
+    function refreshRelay() {
+        var btn = document.getElementById('btnRelay');
+        api('/api/relay').then(function (st) {
+            var d = relayDisplay(st);
+            if (btn) { btn.textContent = d.text; btn.title = d.title; btn.setAttribute('data-mode', d.mode); }
+            var box = document.getElementById('relayStatus');
+            if (box) renderRelayList(st);
+        }).catch(function () {
+            if (btn) { btn.textContent = '中转 —'; btn.title = '读取中转状态失败'; btn.setAttribute('data-mode', 'off'); }
+        });
+    }
+
+    function renderRelayList(st) {
+        var box = document.getElementById('relayStatus');
+        if (!box) return;
+        var items = (st && st.items) || [];
+        if (!items.length) { box.innerHTML = '<div class="lc-tools-empty">暂无中转站，可在下方添加</div>'; return; }
+        var html = '';
+        items.forEach(function (r) {
+            var m = r.type === 'http'
+                ? (r.mode === 'websocket' ? 'WebSocket' : r.mode === 'longpoll' ? '长轮询' : '连接中')
+                : 'TCP 原中转';
+            html += '<div class="lc-tools-item"><span class="li-name">' + esc(r.address) + '</span>'
+                  + '<span class="li-meta">' + esc(m)
+                  + '<button class="lc-relay-remove" data-addr="' + esc(r.address) + '">移除</button></span></div>';
+        });
+        html += '<div class="lc-tools-hint">本机网关 ' + esc(st.localHttp || '') + '（缺省端口 ' + esc(String(st.defaultPort || 7790)) + '）</div>';
+        box.innerHTML = html;
+        box.querySelectorAll('.lc-relay-remove').forEach(function (b) {
+            b.addEventListener('click', function () {
+                removeRelay(b.getAttribute('data-addr'));
+            });
+        });
+    }
+
+    function addRelay() {
+        var input = document.getElementById('relayInput');
+        if (!input) return;
+        var addr = (input.value || '').trim();
+        if (!addr) { toast('请输入中转地址'); return; }
+        api('/api/relay', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'add', address: addr })
+        }).then(function (r) {
+            if (r && r.error) toast('添加失败：' + r.error);
+            else { input.value = ''; toast('已添加中转：' + addr); }
+            refreshRelay();
+        }).catch(function () { toast('添加失败，请检查与宿主的连接'); });
+    }
+
+    function removeRelay(addr) {
+        if (!addr) return;
+        api('/api/relay', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'remove', address: addr })
+        }).then(function (r) {
+            if (r && r.error) toast('移除失败：' + r.error);
+            else toast('已移除中转：' + addr);
+            refreshRelay();
+        }).catch(function () { toast('移除失败'); });
+    }
+
     /* ---------- qaul 网络节点（libp2p 邻居） ---------- */
 
     function refreshQaul() {
@@ -2468,6 +2558,21 @@
         if (btnIdentity) btnIdentity.addEventListener('click', openIdentityDialog);
         var btnQaul = document.getElementById('btnQaul');
         if (btnQaul) btnQaul.addEventListener('click', openQaulDialog);
+        var btnRelay = document.getElementById('btnRelay');
+        if (btnRelay) btnRelay.addEventListener('click', function () {
+            // 点中转徽标直接打开「工具 → 频道」，那里能看状态并增删。
+            if (typeof toolsOpen === 'function') {
+                toolsOpen();
+                var chTab = document.querySelector('#toolsTabs .lc-tools-tab[data-tab="channel"]');
+                if (chTab) chTab.click();
+            }
+        });
+        var relayAdd = document.getElementById('relayAdd');
+        if (relayAdd) relayAdd.addEventListener('click', addRelay);
+        var relayInput = document.getElementById('relayInput');
+        if (relayInput) relayInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); addRelay(); }
+        });
 
         // 日间 / 夜间主题切换（与 app 端统一）
         var btnTheme = document.getElementById('btnTheme');
@@ -2484,6 +2589,8 @@
         initTools();
         refreshQaul();
         scheduleAdaptive(refreshQaul, 20000);   // 原 8s：qaul 状态变化慢，20s 足够
+        refreshRelay();
+        scheduleAdaptive(refreshRelay, 15000);  // 中转通道 WS/轮询会切换，15s 刷新一次
         els.convChips = document.getElementById('convChips');
 
         Player.init();

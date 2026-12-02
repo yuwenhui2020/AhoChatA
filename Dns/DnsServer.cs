@@ -799,10 +799,15 @@ namespace AhoChatA.DnsCore
 
         private bool IsAllowed(string name)
         {
-            for (string suffix = name; ; suffix = suffix.Substring(suffix.IndexOf('.') + 1))
+            if (string.IsNullOrEmpty(name)) return false;
+            // 与上面 MatchDomain 一致：先取点位置再切，避免后置迭代表达式在
+            // 尾随点/连续点域名上产生下标异常（域名来自外部 DNS 查询，内容不可控）。
+            for (string suffix = name; ;)
             {
                 if (_allowOverrides.Contains(suffix) || _allowedDomains.Contains(suffix)) return true;
-                if (suffix.IndexOf('.') < 0) return false;
+                int dot = suffix.IndexOf('.');
+                if (dot < 0) return false;
+                suffix = suffix.Substring(dot + 1);
             }
         }
 

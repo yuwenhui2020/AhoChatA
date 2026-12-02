@@ -7,10 +7,7 @@ using System.Threading;
 
 namespace AhoChatA
 {
-    /// <summary>
-    /// 局域网摄像头嗅探：监听 UDP 信标 LANCAM，维护带过期的摄像头列表，变化时回调 UI。
-    /// 仅用于局域网发现，不做任何跨网操作。
-    /// </summary>
+    /// <summary>局域网共享画面的快照，LastSeen 使用 UTC。</summary>
     public sealed class CameraInfo
     {
         public string Ip;
@@ -20,23 +17,30 @@ namespace AhoChatA
         public int Height;
         public int Fps;
         public int Rotation;
-        public bool IsScreen;      // true = 对方共享的是屏幕，false = 摄像头
+        public bool IsScreen;
         public DateTime LastSeen;
         public bool IsSelf => Ip == DeviceStatus.Ip;
-        public int AgeSec => (int)(DateTime.Now - LastSeen).TotalSeconds;
+        public int AgeSec => Math.Max(0, (int)(DateTime.UtcNow - LastSeen).TotalSeconds);
         public string Resolution => Width + "x" + Height;
+
+        internal CameraInfo Copy() => (CameraInfo)MemberwiseClone();
     }
 
+    /// <summary>监听 LANCAM 信标。新增、元数据改变、停止和过期均通知 UI；不做跨网发现。</summary>
     public sealed class IpCameraDiscoverer
     {
         private readonly object _lock = new object();
         private UdpClient _sock;
         private Thread _thread;
         private bool _running;
+        private int _generation;
         private readonly Dictionary<string, CameraInfo> _cams = new Dictionary<string, CameraInfo>();
 
         public event Action<List<CameraInfo>> OnCamerasChanged;
-
+        private readonly int _listenPort;
+        public IpCameraDiscoverer() : this(IpCameraServer.BeaconPort) { }
+        internal IpCameraDiscoverer(int listenPort) { _listenPort = listenPort; }
+        internal int ListeningPort { get { lock (_lock) return ((IPEndPoint)_sock.Client.LocalEndPoint).Port; } }
         public bool IsRunning { get { lock (_lock) return _running; } }
 
         public void Start()
@@ -44,17 +48,27 @@ namespace AhoChatA
             lock (_lock)
             {
                 if (_running) return;
+                UdpClient socket = null;
                 try
                 {
-                    _sock = new UdpClient(IpCameraServer.BeaconPort);
-                    _sock.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    // 必须在 Bind 前设置复用；接收循环持有自己的 socket，避免 Stop/Start 后
+                    // 旧线程继续读取新 socket，或者把旧一轮信标写进新一轮列表。
+                    socket = new UdpClient(AddressFamily.InterNetwork);
+                    socket.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    socket.Client.Bind(new IPEndPoint(IPAddress.Any, _listenPort));
+                    socket.Client.ReceiveTimeout = 500;
+                    _sock = socket;
                     _running = true;
-                    _thread = new Thread(Loop) { IsBackground = true };
+                    int generation = ++_generation;
+                    var receiver = socket;
+                    _thread = new Thread(() => Loop(receiver, generation)) { IsBackground = true, Name = "lancam-discovery" };
                     _thread.Start();
                 }
                 catch (Exception ex)
                 {
                     _running = false;
+                    _sock = null;
+                    try { socket?.Close(); } catch { }
                     throw new Exception(L10n.T("嗅探启动失败：") + ex.Message);
                 }
             }
@@ -64,105 +78,125 @@ namespace AhoChatA
         {
             lock (_lock)
             {
-                if (!_running) return;
                 _running = false;
-                // 只关套接字即可让 Receive 抛 ObjectDisposedException 自然退出；
-                // 不再用 Thread.Interrupt（它可能在任意位置打断线程并升级成进程崩溃）
+                ++_generation;
+                // 关闭 socket 自然唤醒 Receive，不使用可能导致 Mono 进程崩溃的 Interrupt。
                 try { _sock?.Close(); } catch { }
                 _sock = null;
-            }
-            lock (_lock)
-            {
+                _thread = null;
                 _cams.Clear();
             }
-            OnCamerasChanged?.Invoke(Snapshot());
+            NotifyChanged();
         }
 
-        private void Loop()
+        private bool IsCurrent(int generation)
         {
-            // 整体兜底：后台线程一旦漏出异常，Mono 会把它升级成进程级 FATAL 崩溃
-            try { LoopCore(); }
+            lock (_lock) return _running && generation == _generation;
+        }
+
+        private void Loop(UdpClient socket, int generation)
+        {
+            var ep = new IPEndPoint(IPAddress.Any, _listenPort);
+            try
+            {
+                while (IsCurrent(generation))
+                {
+                    try
+                    {
+                        byte[] data = socket.Receive(ref ep);
+                        if (data != null && data.Length > 0 && data.Length <= 2048)
+                            Parse(Encoding.UTF8.GetString(data), ep.Address, generation);
+                    }
+                    catch (SocketException) { if (!IsCurrent(generation)) break; }
+                    catch (ObjectDisposedException) { break; }
+                    PruneAndNotify(generation);
+                }
+            }
             catch (ThreadInterruptedException) { }
             catch (ObjectDisposedException) { }
-            catch { }
+            finally { try { socket.Close(); } catch { } }
         }
 
-        private void LoopCore()
+        // generation=0 also permits dependency-free protocol tests without binding a UDP port.
+        internal void Parse(string msg, IPAddress sourceIp, int generation = 0)
         {
-            var ep = new IPEndPoint(IPAddress.Any, IpCameraServer.BeaconPort);
-            DateTime lastPrune = DateTime.Now;
-            while (true)
-            {
-                bool running;
-                lock (_lock) running = _running;
-                if (!running) break;
-                try
-                {
-                    // 用带超时的接收，便于周期性清理过期项
-                    _sock.Client.ReceiveTimeout = 500;
-                    byte[] data = _sock.Receive(ref ep);
-                    if (data != null && data.Length > 0) Parse(Encoding.UTF8.GetString(data));
-                }
-                catch (ThreadInterruptedException) { break; }
-                catch (SocketException) { /* 超时，继续 */ }
-                catch (ObjectDisposedException) { break; }
-                catch { }
-
-                if ((DateTime.Now - lastPrune).TotalMilliseconds > 500)
-                {
-                    lastPrune = DateTime.Now;
-                    // 必须隔离：Stop() 在线程任意位置 Interrupt 时，异常若逃出本方法
-                    // 会直接变成 FATAL（Mono 后台线程未捕获异常 → 整个进程 SIGABRT）
-                    try { PruneAndNotify(); }
-                    catch (ThreadInterruptedException) { break; }
-                    catch { }
-                }
-            }
-        }
-
-        private void Parse(string msg)
-        {
-            if (string.IsNullOrEmpty(msg)) return;
+            if (string.IsNullOrEmpty(msg) || msg.Length > 2048 || sourceIp == null) return;
             var p = msg.Split('|');
-            if (p.Length < 5 || p[0] != "LANCAM") return;
-            string ip = p[1];
-            if (string.IsNullOrEmpty(ip) || ip == DeviceStatus.Ip) return; // 忽略自己
-            if (!int.TryParse(p[2], out int port)) return;
-            string name = p[3];
-            int w = 0, h = 0, fps = 0;
+            if (p.Length < 4 || (p[0] != "LANCAM" && p[0] != "LANCAM-STOP")) return;
+            IPAddress advertisedIp;
+            int port;
+            if (!IPAddress.TryParse(p[1], out advertisedIp)
+                || advertisedIp.AddressFamily != AddressFamily.InterNetwork
+                || !advertisedIp.Equals(sourceIp)
+                || advertisedIp.ToString() == DeviceStatus.Ip
+                || !int.TryParse(p[2], out port) || port < 1 || port > 65535)
+                return;
+
+            string key = advertisedIp + ":" + port;
+            if (p[0] == "LANCAM-STOP")
+            {
+                bool removed;
+                lock (_lock)
+                {
+                    if (generation != 0 && (!_running || generation != _generation)) return;
+                    removed = _cams.Remove(key);
+                }
+                if (removed) NotifyChanged();
+                return;
+            }
+            if (p.Length < 5 || p[3].Length > 256) return;
             var rh = p[4].Split('@');
             var wh = rh[0].Split('x');
-            if (wh.Length == 2) { int.TryParse(wh[0], out w); int.TryParse(wh[1], out h); }
-            if (rh.Length == 2) int.TryParse(rh[1], out fps);
+            int w, h, fps;
+            if (rh.Length != 2 || wh.Length != 2
+                || !int.TryParse(wh[0], out w) || w < 1 || w > 16384
+                || !int.TryParse(wh[1], out h) || h < 1 || h > 16384
+                || !int.TryParse(rh[1], out fps) || fps < 1 || fps > 240) return;
             int rot = 0;
-            if (p.Length > 5) int.TryParse(p[5], out rot);
-            // 第 7 字段（可选）：camera / screen。老版本没有这个字段，按摄像头处理
-            bool isScreen = p.Length > 6 && p[6] == "screen";
-
-            lock (_lock)
-            {
-                string key = ip + ":" + port;
-                if (!_cams.TryGetValue(key, out var ci)) { ci = new CameraInfo(); _cams[key] = ci; }
-                ci.Ip = ip; ci.Port = port; ci.Name = name; ci.Width = w; ci.Height = h; ci.Fps = fps;
-                ci.Rotation = rot;
-                ci.IsScreen = isScreen;
-                ci.LastSeen = DateTime.Now;
-            }
-        }
-
-        private void PruneAndNotify()
-        {
+            if (p.Length > 5 && !int.TryParse(p[5], out rot)) return;
+            rot = ((rot % 360) + 360) % 360;
+            if (rot % 90 != 0) return;
+            // 五/六字段旧版信标默认为摄像头；保留新版本追加字段的兼容性。
+            bool screen = p.Length > 6 && p[6] == "screen";
             bool changed;
             lock (_lock)
             {
-                changed = false;
-                var keys = new List<string>(_cams.Keys);
-                foreach (var k in keys)
+                if (generation != 0 && (!_running || generation != _generation)) return;
+                CameraInfo old;
+                changed = !_cams.TryGetValue(key, out old) || old.Name != p[3]
+                    || old.Width != w || old.Height != h || old.Fps != fps
+                    || old.Rotation != rot || old.IsScreen != screen;
+                _cams[key] = new CameraInfo
                 {
-                    if (_cams[k].AgeSec > 4) { _cams.Remove(k); changed = true; }
-                }
+                    Ip = advertisedIp.ToString(), Port = port, Name = p[3], Width = w, Height = h,
+                    Fps = fps, Rotation = rot, IsScreen = screen, LastSeen = DateTime.UtcNow
+                };
             }
-            if (changed) OnCamerasChanged?.Invoke(Snapshot());
+            // 相同心跳只续期，不每秒重建列表；新增/改分辨率则立即刷新，不再等另一台过期。
+            if (changed) NotifyChanged();
+        }
+
+        internal void PruneAndNotify(int generation = 0)
+        {
+            bool changed = false;
+            lock (_lock)
+            {
+                if (generation != 0 && (!_running || generation != _generation)) return;
+                foreach (var key in new List<string>(_cams.Keys))
+                    if (_cams[key].AgeSec > 4) { _cams.Remove(key); changed = true; }
+            }
+            if (changed) NotifyChanged();
+        }
+
+        private void NotifyChanged()
+        {
+            var handlers = OnCamerasChanged;
+            if (handlers == null) return;
+            // 订阅者不能修改发现缓存，也不能用异常中止后台接收循环。
+            foreach (Action<List<CameraInfo>> handler in handlers.GetInvocationList())
+            {
+                try { handler(Snapshot()); } catch { }
+            }
         }
 
         public List<CameraInfo> Snapshot()
@@ -170,8 +204,9 @@ namespace AhoChatA
             lock (_lock)
             {
                 var list = new List<CameraInfo>();
-                foreach (var kv in _cams) if (kv.Value.AgeSec <= 4) list.Add(kv.Value);
-                list.Sort((a, b) => a.Name.CompareTo(b.Name));
+                foreach (var camera in _cams.Values)
+                    if (camera.AgeSec <= 4) list.Add(camera.Copy());
+                list.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
                 return list;
             }
         }
