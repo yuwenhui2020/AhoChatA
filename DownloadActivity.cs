@@ -154,6 +154,7 @@ namespace AhoChatA
         private AlertDialog _newTaskDialog;
         private CancellationTokenSource _inspectCancellation;
         private volatile bool _destroyed;
+        private string _lastListSignature;
         
         // 新增功能组件
         private LinearLayout _categoryBar;
@@ -175,8 +176,16 @@ namespace AhoChatA
         {
             base.OnCreate(savedInstanceState);
             DownloadCenter.AppContext = ApplicationContext;
-            DownloadCenter.LoadHistory();
-            DownloadEngine.EnsureInitialized(ApplicationContext);
+            // 历史反序列化 + 目录创建不参与首帧；列表由 1.2 秒后的第一次刷新补齐。
+            Task.Run(() =>
+            {
+                try
+                {
+                    DownloadCenter.LoadHistory();
+                    DownloadEngine.EnsureInitialized(ApplicationContext);
+                }
+                catch (Exception ex) { Android.Util.Log.Warn("MchatDl", "下载中心初始化失败: " + ex.Message); }
+            });
             LoadSettings();
             BuildUi();
             HandleNewTaskIntent(Intent);
@@ -721,8 +730,23 @@ namespace AhoChatA
         {
             if (_list == null || IsFinishing) return;
             var tasks = DownloadCenter.List();
+
+            // 只有任务状态/进度/选中项真的变了才重建卡片；1.2 秒轮询大多是无变化的，
+            // 原实现每次 RemoveAllViews + 重建所有卡片，任务多时主线程会周期性卡顿。
+            var sig = new StringBuilder();
+            sig.Append(_currentCategory).Append('|').Append(_batchMode ? 1 : 0).Append('|');
+            foreach (var id in _selectedIds) sig.Append(id).Append(',');
+            sig.Append('|');
+            foreach (var t in tasks)
+                sig.Append(t.Id).Append(':').Append(t.Status).Append(':').Append(t.Progress)
+                   .Append(':').Append(t.Done).Append(':').Append(t.Total)
+                   .Append(':').Append(t.Error).Append(';');
+            string next = sig.ToString();
+            if (next == _lastListSignature) return;
+            _lastListSignature = next;
+
             _list.RemoveAllViews();
-            
+
             // 过滤分类
             var filtered = tasks.Where(t => MatchCategory(t)).ToList();
             
@@ -837,11 +861,17 @@ namespace AhoChatA
                 var rid = t.Id;
                 retry.Click += (s, e) =>
                 {
-                    try
+                    // Retry 内部会写历史文件，放后台再做，按钮立即响应。
+                    Task.Run(() =>
                     {
-                        if (DownloadCenter.Retry(rid)) L10n.Toast(this, L10n.T("已重新加入下载"), ToastLength.Short).Show();
-                    }
-                    catch { }
+                        bool ok = false;
+                        try { ok = DownloadCenter.Retry(rid); }
+                        catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "重试失败: " + ex.Message); }
+                        if (ok) RunOnUiThread(() =>
+                        {
+                            if (!_destroyed) L10n.Toast(this, L10n.T("已重新加入下载"), ToastLength.Short).Show();
+                        });
+                    });
                 };
                 top.AddView(retry);
             }
@@ -852,7 +882,17 @@ namespace AhoChatA
                     var cancel = new TextView(this) { Text = L10n.T("取消"), TextSize = 14, Gravity = GravityFlags.Center };
                     cancel.SetTextColor(Warn);
                     cancel.SetPadding(Dp(12), Dp(8), Dp(8), Dp(8));
-                    cancel.Click += (s, e) => { if (DownloadCenter.Cancel(t.Id)) Refresh(); };
+                    cancel.Click += (s, e) =>
+                    {
+                        var id = t.Id;
+                        Task.Run(() =>
+                        {
+                            bool ok = false;
+                            try { ok = DownloadCenter.Cancel(id); }
+                            catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "取消失败: " + ex.Message); }
+                            if (ok) RunOnUiThread(() => { if (!_destroyed) Refresh(); });
+                        });
+                    };
                     top.AddView(cancel);
                 }
             }
@@ -1001,20 +1041,36 @@ namespace AhoChatA
 
         private void BatchCancelAll()
         {
-            foreach (var id in _selectedIds.ToList())
-                DownloadCenter.Cancel(id);
-            ExitBatchMode();
-            Refresh();
-            L10n.Toast(this, L10n.T("已取消选中任务"), ToastLength.Short).Show();
+            var ids = _selectedIds.ToList();
+            Task.Run(() =>
+            {
+                foreach (var id in ids)
+                    try { DownloadCenter.Cancel(id); }
+                    catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "批量取消失败: " + ex.Message); }
+                RunOnUiThread(() =>
+                {
+                    if (_destroyed) return;
+                    ExitBatchMode();
+                    L10n.Toast(this, L10n.T("已取消选中任务"), ToastLength.Short).Show();
+                });
+            });
         }
 
         private void BatchRetryFailed()
         {
-            foreach (var id in _selectedIds.ToList())
-                DownloadCenter.Retry(id);
-            ExitBatchMode();
-            Refresh();
-            L10n.Toast(this, L10n.T("已重试失败任务"), ToastLength.Short).Show();
+            var ids = _selectedIds.ToList();
+            Task.Run(() =>
+            {
+                foreach (var id in ids)
+                    try { DownloadCenter.Retry(id); }
+                    catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "批量重试失败: " + ex.Message); }
+                RunOnUiThread(() =>
+                {
+                    if (_destroyed) return;
+                    ExitBatchMode();
+                    L10n.Toast(this, L10n.T("已重试失败任务"), ToastLength.Short).Show();
+                });
+            });
         }
 
         private void BatchDeleteSelected()
@@ -1106,7 +1162,15 @@ namespace AhoChatA
                 ("📁", L10n.T("自定义保存目录"), (Action)PickDownloadDirectory),
                 ("⚡", L10n.T("限速设置"), (Action)ToggleSpeedLimit),
                 ("📋", L10n.T("剪贴板监听"), (Action)ToggleClipboardMonitor),
-                ("🗑️", L10n.T("清除已完成"), (Action)(() => { DownloadCenter.ClearDone(); Refresh(); })),
+                ("🗑️", L10n.T("清除已完成"), (Action)(() =>
+                {
+                    Task.Run(() =>
+                    {
+                        try { DownloadCenter.ClearDone(); }
+                        catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "清除已完成失败: " + ex.Message); }
+                        RunOnUiThread(() => { if (!_destroyed) Refresh(); });
+                    });
+                })),
                 ("📤", L10n.T("导出任务列表"), (Action)ExportTaskList),
                 ("⚙️", L10n.T("完成动作设置"), (Action)ShowCompletionActions),
             };

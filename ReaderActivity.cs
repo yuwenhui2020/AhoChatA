@@ -122,6 +122,7 @@ namespace AhoChatA
         private NovelParseResult _parsed;
         private readonly List<CheckBox> _parseChecks = new List<CheckBox>();
         private bool _parsing;
+        private int _chapterRenderGen;
         private bool _previewing;
         private const int ChapterPreviewLimit = 8000;
         // 旧发现页状态保留，方法仍可复用，但入口已被「解析」替换
@@ -1138,27 +1139,39 @@ namespace AhoChatA
         /// 收到书籍直投：在书架中按书名（入库时一致）定位已导入的书，打开即读；
         /// 若尚未入库则兜底直接导入再打开。避免重复入库产生多本同名书。
         /// </summary>
-        private void AutoOpenBookPath(string path, string name)
+        private async void AutoOpenBookPath(string path, string name)
         {
             try
             {
-                _shelf = ReaderLibrary.Shelf();
-                string nm = ReaderLibrary.NormalizeName(name);
-                var item = _shelf.Find(x => x.Name == nm)
-                        ?? _shelf.Find(x => x.Name == name);
+                // 整本读盘 + 解析 + 写书架全放后台；回到主线程再打开阅读页。
+                List<ShelfItem> shelf = null;
+                ShelfItem item = null;
+                string error = null;
+                await Task.Run(() =>
+                {
+                    shelf = ReaderLibrary.Shelf();
+                    string nm = ReaderLibrary.NormalizeName(name);
+                    item = shelf.Find(x => x.Name == nm) ?? shelf.Find(x => x.Name == name);
+                    if (item == null)
+                    {
+                        var baseName = System.IO.Path.GetFileNameWithoutExtension(path);
+                        item = shelf.Find(x => System.IO.Path.GetFileNameWithoutExtension(x.Path ?? "") == baseName);
+                    }
+                    if (item == null)
+                    {
+                        string err;
+                        var it = ReaderLibrary.Import(name, File.ReadAllBytes(path), out err);
+                        if (it == null) error = err ?? L10n.T("打开失败");
+                        else { item = it; shelf = ReaderLibrary.Shelf(); }
+                    }
+                });
                 if (item == null)
                 {
-                    var baseName = System.IO.Path.GetFileNameWithoutExtension(path);
-                    item = _shelf.Find(x => System.IO.Path.GetFileNameWithoutExtension(x.Path ?? "") == baseName);
+                    ShowToast(error ?? L10n.T("打开失败"));
+                    return;
                 }
-                if (item == null)
-                {
-                    string err;
-                    var it = ReaderLibrary.Import(name, File.ReadAllBytes(path), out err);
-                    if (it == null) { ShowToast(err ?? L10n.T("打开失败")); return; }
-                    item = it;
-                }
-                _ = OpenBookInternal(item.Id, -1, -1);
+                _shelf = shelf ?? ReaderLibrary.Shelf();
+                await OpenBookInternal(item.Id, -1, -1);
             }
             catch (Exception ex)
             {
@@ -3913,10 +3926,11 @@ namespace AhoChatA
             _parseStatus.Text = L10n.T("正在解析…");
             try
             {
-                var result = await NovelAnalyzer.ParseAsync(url, msg => RunOnUiThread(() =>
+                // ParseAsync 首个 await 之前会读整份书源 JSON，放后台跑，别卡住解析按钮。
+                var result = await Task.Run(() => NovelAnalyzer.ParseAsync(url, msg => RunOnUiThread(() =>
                 {
                     if (_parseStatus != null) _parseStatus.Text = msg;
-                }));
+                })));
                 if (result == null || result.Chapters.Count == 0)
                 {
                     _parseStatus.Text = result == null ? L10n.T("解析失败") : result.Message;
@@ -3924,7 +3938,7 @@ namespace AhoChatA
                     return;
                 }
                 _parsed = result;
-                AddParsedBookToShelf(result);
+                await AddParsedBookToShelfAsync(result);
                 RenderParsedChapters();
             }
             catch (Exception ex)
@@ -3936,41 +3950,54 @@ namespace AhoChatA
             finally { _parsing = false; }
         }
 
-        /// <summary>解析成功的书默认加入书架：目录直接落盘，封面后台抓取到本地缓存。</summary>
-        private void AddParsedBookToShelf(NovelParseResult result)
+        /// <summary>解析成功的书默认加入书架：目录落盘放后台，封面异步抓到本地缓存。</summary>
+        private async Task AddParsedBookToShelfAsync(NovelParseResult result)
         {
             try
             {
                 var book = result.Book;
                 if (book == null) return;
-                var list = ReaderLibrary.Shelf();
-                var key = string.IsNullOrEmpty(book.BookUrl) ? (book.TocUrl ?? "") : book.BookUrl;
-                var existing = list.Find(x => x.Type == "online" &&
-                    ((!string.IsNullOrEmpty(key) && (x.BookUrl == key || x.TocUrl == key)) ||
-                     (!string.IsNullOrEmpty(book.Name) && x.Name == book.Name)));
-                if (existing != null)
-                {
-                    if (!string.IsNullOrEmpty(book.CoverUrl)) existing.CoverUrl = book.CoverUrl;
-                    existing.Total = result.Chapters.Count;
-                    ReaderLibrary.SaveShelf(list);
-                    ReaderLibrary.SaveToc(existing.Id, result.Chapters);
-                    _ = CacheOnlineCoverAsync(existing.Id, book);
-                    return;
-                }
+                List<ShelfItem> shelf = null;
+                string sid = null;
+                bool added = false;
 
-                var sid = "online_" + Guid.NewGuid().ToString("N");
-                list.Insert(0, new ShelfItem
+                await Task.Run(() =>
                 {
-                    Id = sid, Name = book.Name, Author = book.Author, Type = "online",
-                    SourceUrl = book.SourceUrl, BookUrl = book.BookUrl, TocUrl = book.TocUrl,
-                    CoverUrl = book.CoverUrl, Total = result.Chapters.Count, Added = DateTime.Now
+                    shelf = ReaderLibrary.Shelf();
+                    var key = string.IsNullOrEmpty(book.BookUrl) ? (book.TocUrl ?? "") : book.BookUrl;
+                    var existing = shelf.Find(x => x.Type == "online" &&
+                        ((!string.IsNullOrEmpty(key) && (x.BookUrl == key || x.TocUrl == key)) ||
+                         (!string.IsNullOrEmpty(book.Name) && x.Name == book.Name)));
+                    if (existing != null)
+                    {
+                        if (!string.IsNullOrEmpty(book.CoverUrl)) existing.CoverUrl = book.CoverUrl;
+                        existing.Total = result.Chapters.Count;
+                        ReaderLibrary.SaveShelf(shelf);
+                        ReaderLibrary.SaveToc(existing.Id, result.Chapters);
+                        sid = existing.Id;
+                        return;
+                    }
+
+                    sid = "online_" + Guid.NewGuid().ToString("N");
+                    shelf.Insert(0, new ShelfItem
+                    {
+                        Id = sid, Name = book.Name, Author = book.Author, Type = "online",
+                        SourceUrl = book.SourceUrl, BookUrl = book.BookUrl, TocUrl = book.TocUrl,
+                        CoverUrl = book.CoverUrl, Total = result.Chapters.Count, Added = DateTime.Now
+                    });
+                    ReaderLibrary.SaveShelf(shelf);
+                    ReaderLibrary.SaveToc(sid, result.Chapters);
+                    added = true;
                 });
-                ReaderLibrary.SaveShelf(list);
-                ReaderLibrary.SaveToc(sid, result.Chapters);
-                _shelf = ReaderLibrary.Shelf();
-                RenderShelf();
-                ShowToast(L10n.T("已加入书架"));
-                _ = CacheOnlineCoverAsync(sid, book);
+
+                if (string.IsNullOrEmpty(sid)) return;
+                if (!string.IsNullOrEmpty(book.CoverUrl)) _ = CacheOnlineCoverAsync(sid, book);
+                if (added)
+                {
+                    _shelf = shelf;
+                    RenderShelf();
+                    ShowToast(L10n.T("已加入书架"));
+                }
             }
             catch (Exception ex)
             {
@@ -3990,6 +4017,7 @@ namespace AhoChatA
         private void RenderParsedChapters()
         {
             if (_exBody == null || _parsed == null) return;
+            int gen = ++_chapterRenderGen;
             // RenderParseIntro 会清空状态；先保存解析结果，恢复后再渲染章节列表
             var parsed = _parsed;
             RenderParseIntro();
@@ -4024,8 +4052,13 @@ namespace AhoChatA
             actions.AddView(ParseAction(L10n.T("加载更多"), v => LoadMoreParseChapters()));
             _exBody.AddView(actions);
 
-            for (int i = 0; i < _parsed.Chapters.Count; i++)
-                _exBody.AddView(ParseChapterRow(i, _parsed.Chapters[i]));
+            // 上千章一次建 View 会卡住解析页：放进独立容器，每 40 章让出一次主线程。
+            var rows = new LinearLayout(this) { Orientation = Orientation.Vertical };
+            rows.LayoutParameters = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+            _exBody.AddView(rows);
+            _parseStatus.Text = L10n.T("正在加载章节列表…");
+            PostChapterRows(rows, 0, gen);
 
             var download = new TextView(this) { Text = L10n.T("下载选中章节"), TextSize = 15 };
             download.Gravity = GravityFlags.Center;
@@ -4038,8 +4071,26 @@ namespace AhoChatA
             download.Click += (s, e) => DownloadParsedChapters();
             _exBody.AddView(download);
 
-            _parseStatus.Text = _parsed.Message;
             _exTitle.Text = _parsed.SourceName;
+        }
+
+        /// <summary>分批创建章节行：每批完成后用 Post 让出主线程，避免长列表卡死界面。</summary>
+        private void PostChapterRows(LinearLayout rows, int start, int gen)
+        {
+            // 加载更多会重建列表：旧批次不能继续往脱离父容器的旧 rows 添加，
+            // 也不能覆盖新批次的完成状态。
+            if (gen != _chapterRenderGen || rows == null || rows.Parent != _exBody
+                || _exBody == null || _parsed == null || _parsed.Chapters == null
+                || IsFinishing || IsDestroyed) return;
+            const int batch = 40;
+            var chapters = _parsed.Chapters;
+            int end = System.Math.Min(start + batch, chapters.Count);
+            for (int i = start; i < end; i++)
+                rows.AddView(ParseChapterRow(i, chapters[i]));
+            if (end < chapters.Count)
+                rows.Post(() => PostChapterRows(rows, end, gen));
+            else if (_parseStatus != null)
+                _parseStatus.Text = _parsed.Message;
         }
 
         private TextView ParseAction(string text, Action<View> onClick)

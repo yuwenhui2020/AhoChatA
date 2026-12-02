@@ -155,7 +155,8 @@ namespace AhoChatA.Vod
                 ? L10n.T("章节 txt 与合并 txt 将保存到: ") + NovelDir()
                 : L10n.T("合并后的 txt 将保存到: ") + NovelDir();
             lock (_lock) _tasks[t.Id] = t;
-            SaveHistory();
+            // 历史落盘可能包含整本目录的 JSON，别在解析页按钮回调里做。
+            Task.Run(() => SaveHistory());
             Task.Run(async () => await RunNovelChapters(t.Id).ConfigureAwait(false));
             return t;
         }
@@ -809,7 +810,8 @@ namespace AhoChatA.Vod
         // 的任务落盘，保证用户回到下载管理器仍能找到已经下载好的文件。
 
         private const string HistoryFileName = "download_history.json";
-        private static bool _historyLoaded;
+        private static int _historyLoaded;
+        private static readonly object _historyIoGate = new object();
 
         private static string HistoryPath()
         {
@@ -845,13 +847,17 @@ namespace AhoChatA.Vod
         /// <summary>载入历史记录（只恢复已结束的任务；进行中的任务重启后已无上下文）。</summary>
         public static void LoadHistory()
         {
-            if (_historyLoaded) return;
-            _historyLoaded = true;
+            // 页面、网页 API 可能同时触发：只让一个线程真正读盘。
+            if (System.Threading.Interlocked.Exchange(ref _historyLoaded, 1) != 0) return;
+            List<HistoryRecord> records = null;
             try
             {
-                var file = HistoryPath();
-                if (!File.Exists(file)) return;
-                var records = Newtonsoft.Json.JsonConvert.DeserializeObject<List<HistoryRecord>>(File.ReadAllText(file));
+                lock (_historyIoGate)
+                {
+                    var file = HistoryPath();
+                    if (!File.Exists(file)) return;
+                    records = Newtonsoft.Json.JsonConvert.DeserializeObject<List<HistoryRecord>>(File.ReadAllText(file));
+                }
                 if (records == null) return;
                 lock (_lock)
                 {
@@ -893,50 +899,55 @@ namespace AhoChatA.Vod
         {
             try
             {
-                var list = new List<HistoryRecord>();
-                lock (_lock)
+                // 快照与写盘必须在同一把 IO 锁内完成：否则后发的完成状态会被先发但
+                // 更晚落盘的旧快照覆盖，已结束任务会从历史里消失。
+                lock (_historyIoGate)
                 {
-                    foreach (var kv in _tasks)
+                    var list = new List<HistoryRecord>();
+                    lock (_lock)
                     {
-                        var t = kv.Value;
-                        if (t == null) continue;
-                        if (t.Status != "done" && t.Status != "failed" && t.Status != "canceled") continue;
-                        list.Add(new HistoryRecord
+                        foreach (var kv in _tasks)
                         {
-                            Id = t.Id,
-                            Type = t.Type,
-                            Title = t.Title,
-                            Status = t.Status,
-                            Progress = t.Progress,
-                            Error = t.Error,
-                            OutputPath = t.OutputPath,
-                            DirHint = t.DirHint,
-                            Quality = t.Quality,
-                            Url = t.Url,
-                            DownloadInfo = t.DownloadInfo,
-                            AddedTicks = t.Added.Ticks,
-                            DownloadedBytes = t.DownloadedBytes,
-                            TotalBytes = t.TotalBytes,
-                            MusicSong = t.MusicSong,
-                            NovelChaptersJson = t.NovelChapters == null ? "" :
-                                Newtonsoft.Json.JsonConvert.SerializeObject(t.NovelChapters.Select(c => new Chapter
-                                {
-                                    Index = c.Index, Title = c.Title, Url = c.Url,
-                                    IsVolume = c.IsVolume, IsVip = c.IsVip, IsPay = c.IsPay, Tag = c.Tag
-                                }).ToList()),
-                            NovelSourceKey = t.NovelSourceKey ?? "",
-                            NovelSourceName = t.NovelSourceName ?? "",
-                            PerChapterFiles = t.PerChapterFiles
-                        });
+                            var t = kv.Value;
+                            if (t == null) continue;
+                            if (t.Status != "done" && t.Status != "failed" && t.Status != "canceled") continue;
+                            list.Add(new HistoryRecord
+                            {
+                                Id = t.Id,
+                                Type = t.Type,
+                                Title = t.Title,
+                                Status = t.Status,
+                                Progress = t.Progress,
+                                Error = t.Error,
+                                OutputPath = t.OutputPath,
+                                DirHint = t.DirHint,
+                                Quality = t.Quality,
+                                Url = t.Url,
+                                DownloadInfo = t.DownloadInfo,
+                                AddedTicks = t.Added.Ticks,
+                                DownloadedBytes = t.DownloadedBytes,
+                                TotalBytes = t.TotalBytes,
+                                MusicSong = t.MusicSong,
+                                NovelChaptersJson = t.NovelChapters == null ? "" :
+                                    Newtonsoft.Json.JsonConvert.SerializeObject(t.NovelChapters.Select(c => new Chapter
+                                    {
+                                        Index = c.Index, Title = c.Title, Url = c.Url,
+                                        IsVolume = c.IsVolume, IsVip = c.IsVip, IsPay = c.IsPay, Tag = c.Tag
+                                    }).ToList()),
+                                NovelSourceKey = t.NovelSourceKey ?? "",
+                                NovelSourceName = t.NovelSourceName ?? "",
+                                PerChapterFiles = t.PerChapterFiles
+                            });
+                        }
                     }
+                    var file = HistoryPath();
+                    if (list.Count == 0)
+                    {
+                        try { if (File.Exists(file)) File.Delete(file); } catch { }
+                        return;
+                    }
+                    File.WriteAllText(file, Newtonsoft.Json.JsonConvert.SerializeObject(list));
                 }
-                var file = HistoryPath();
-                if (list.Count == 0)
-                {
-                    try { if (File.Exists(file)) File.Delete(file); } catch { }
-                    return;
-                }
-                File.WriteAllText(file, Newtonsoft.Json.JsonConvert.SerializeObject(list));
             }
             catch (System.Exception ex) { Android.Util.Log.Warn("MchatDl", "保存下载历史失败: " + ex.Message); }
         }

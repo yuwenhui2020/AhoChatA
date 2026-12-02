@@ -31,7 +31,13 @@ namespace AhoChatA
         private static readonly object webStartGate = new object();
         private static int _bgStarted;
         private static volatile WebServer _web;
-        private static bool _webRetryInProgress;
+        // Web 控制台最多自动重试 5 次，每次间隔 3 秒；等待期间不占用线程。
+        private const int WebStartMaxAttempts = 5;
+        private const int WebStartRetryDelayMs = 3000;
+        private static int _webStarting;
+        // 退出/重进时递增：旧后台任务的闸门释放与回调不能作用到新会话。
+        private static long _sessionGeneration;
+        private static System.Threading.Tasks.Task _shutdownTask;
         private static bool _webDependentsStarted;
         private static readonly System.Collections.Generic.List<Action<WebServer.ServiceHealth>> _webRetryCallbacks =
             new System.Collections.Generic.List<Action<WebServer.ServiceHealth>>();
@@ -171,9 +177,17 @@ namespace AhoChatA
             if (System.Threading.Interlocked.CompareExchange(ref _bgStarted, 1, 0) != 0) return;
             Perf.Mark("→ 后台启动服务");
             var host = ctx;
+            System.Threading.Tasks.Task priorShutdown;
+            lock (gate) priorShutdown = _shutdownTask;
             var bg = new System.Threading.Thread(() =>
             {
-                try { StartBackgroundServices(host); }
+                try
+                {
+                    // 上次「彻底退出」的端口/广播释放必须先完成，否则新会话会撞端口，
+                    // 或旧的 MusicSync.Stop() 落在新 Start() 之后把新会话一起停掉。
+                    try { if (priorShutdown != null) priorShutdown.Wait(); } catch { }
+                    StartBackgroundServices(host);
+                }
                 catch (Exception ex)
                 { Android.Util.Log.Error("Mchat", "后台服务启动失败: " + ex.Message); }
             }) { IsBackground = true, Name = "corehost-bg" };
@@ -215,23 +229,57 @@ namespace AhoChatA
                 Perf.Mark("后台：Bridge.Start 完成");
             });
 
+            // 失败自动重试 5 次、间隔 3 秒；用 await Task.Delay 而不是 Sleep，
+            // 等待期间不占线程，也不会把冷启动的后台队列堵住。
+            long generation = System.Threading.Interlocked.Read(ref _sessionGeneration);
+            System.Threading.Tasks.Task.Run(async () =>
+            {
+                await StartWebServerTracked(app, startupBridge, generation).ConfigureAwait(false);
+            });
+
+            // 视频本地缓存代理（127.0.0.1:8891）：多线程落盘缓冲 + 遥测；
+            // 进程启动先清 3 天前的过期缓冲文件。代理独立于 WebServer，启动失败自动降级直连。
+            try { VodConfig.SweepDiskCache(); } catch { }
             System.Threading.Tasks.Task.Run(() =>
             {
-                lock (webStartGate)
+                try { VideoCacheProxy.Instance.Start(); }
+                catch (Exception ex) { Android.Util.Log.Error("Mchat", "启动 VideoCacheProxy 失败: " + ex.Message); }
+            });
+        }
+
+        /// <summary>
+        /// Web 控制台统一启动器：后台首启与设置页重试共用。
+        /// 最多 5 次、每次间隔 3 秒；同一时刻只允许一个启动流程（Interlocked 闸门）。
+        /// App 退出或 Bridge 被替换时立即放弃，不把失败实例发布到全局。
+        /// </summary>
+        private static async System.Threading.Tasks.Task<WebServer> StartWebServerTracked(
+            Context app, MchatBridge expectedBridge, long generation)
+        {
+            WebServer started = null;
+            bool owner = false;
+            try
+            {
+                if (System.Threading.Interlocked.Read(ref _sessionGeneration) != generation) return null;
+                owner = System.Threading.Interlocked.CompareExchange(ref _webStarting, 1, 0) == 0;
+                if (!owner) return null; // 已有启动流程在跑，回调由那个流程统一收尾
+
+                for (int attempt = 1; attempt <= WebStartMaxAttempts; attempt++)
                 {
-                    WebServer started = null;
-                for (int attempt = 1; attempt <= 2; attempt++)
-                {
+                    lock (gate)
+                    {
+                        if (System.Threading.Interlocked.Read(ref _sessionGeneration) != generation
+                            || !object.ReferenceEquals(Bridge, expectedBridge)) return null;
+                        if (_web != null) { started = _web; return started; }
+                    }
+
                     WebServer candidate = null;
                     try
                     {
-                        lock (gate)
-                            if (!object.ReferenceEquals(Bridge, startupBridge) || _web != null) break;
-                        candidate = new WebServer(startupBridge, app);
+                        candidate = new WebServer(expectedBridge, app);
                         candidate.Start();
                         lock (gate)
                         {
-                            if (object.ReferenceEquals(Bridge, startupBridge) && _web == null)
+                            if (object.ReferenceEquals(Bridge, expectedBridge) && _web == null)
                             {
                                 _web = candidate;
                                 started = candidate;
@@ -244,33 +292,60 @@ namespace AhoChatA
                                 + ", app=" + started.AppListenerRunning + ", port=" + WebServer.ExternalPortActual + ")");
                             break;
                         }
-                        try { candidate?.Dispose(); } catch { }
-                        candidate = null;
+                        // 期间已被别的流程发布或 App 已退出：丢弃这个候选
                         break;
                     }
                     catch (Exception ex)
                     {
-                        Android.Util.Log.Error("Mchat", "启动 WebServer 失败 attempt=" + attempt + ": " + ex.ToString());
-                        try { candidate?.Dispose(); } catch (Exception disposeEx)
-                        { Android.Util.Log.Error("Mchat", "清理失败的 WebServer 异常: " + disposeEx.ToString()); }
-                        if (attempt < 2) try { System.Threading.Thread.Sleep(250); } catch { }
+                        Android.Util.Log.Error("Mchat", "启动 WebServer 失败 attempt=" + attempt
+                            + "/" + WebStartMaxAttempts + ": " + ex.ToString());
                     }
-                }
-                if (started == null)
-                    Android.Util.Log.Error("Mchat", "WebServer 启动最终失败或已取消（后台启动闸门保持，避免重复启动）");
-                else
-                    StartWebDependents(app, startupBridge);
-                }
-            });
+                    finally
+                    {
+                        try { candidate?.Dispose(); }
+                        catch (Exception ex) { Android.Util.Log.Error("Mchat", "清理失败的 WebServer 异常: " + ex.ToString()); }
+                    }
 
-            // 视频本地缓存代理（127.0.0.1:8891）：多线程落盘缓冲 + 遥测；
-            // 进程启动先清 3 天前的过期缓冲文件。代理独立于 WebServer，启动失败自动降级直连。
-            try { VodConfig.SweepDiskCache(); } catch { }
-            System.Threading.Tasks.Task.Run(() =>
+                    if (attempt < WebStartMaxAttempts)
+                        await System.Threading.Tasks.Task.Delay(WebStartRetryDelayMs).ConfigureAwait(false);
+                }
+
+                if (started == null)
+                    Android.Util.Log.Error("Mchat", "WebServer 启动最终失败（已重试 " + WebStartMaxAttempts
+                        + " 次，间隔 " + (WebStartRetryDelayMs / 1000) + " 秒）");
+                else
+                    StartWebDependents(app, expectedBridge);
+                return started;
+            }
+            finally
             {
-                try { VideoCacheProxy.Instance.Start(); }
-                catch (Exception ex) { Android.Util.Log.Error("Mchat", "启动 VideoCacheProxy 失败: " + ex.Message); }
-            });
+                // 只有本代 owner 才能释放闸门；跨代时 Shutdown 已经清过闸门和回调。
+                if (owner && System.Threading.Interlocked.Read(ref _sessionGeneration) == generation)
+                {
+                    System.Threading.Interlocked.Exchange(ref _webStarting, 0);
+                    NotifyWebStartCallbacks(started, generation);
+                }
+            }
+        }
+
+        /// <summary>把启动结果通知给所有等待者（设置页重试卡片），回调一律丢到线程池。</summary>
+        private static void NotifyWebStartCallbacks(WebServer started, long generation)
+        {
+            System.Collections.Generic.List<Action<WebServer.ServiceHealth>> callbacks;
+            lock (gate)
+            {
+                if (System.Threading.Interlocked.Read(ref _sessionGeneration) != generation
+                    || _webRetryCallbacks.Count == 0) return;
+                callbacks = new System.Collections.Generic.List<Action<WebServer.ServiceHealth>>(_webRetryCallbacks);
+                _webRetryCallbacks.Clear();
+            }
+            WebServer.ServiceHealth health;
+            try { health = started != null ? WebServer.ProbeHealth() : WebServer.ServiceHealth.NotRunning; }
+            catch { health = WebServer.ServiceHealth.Unresponsive; }
+            foreach (var callback in callbacks)
+            {
+                System.Threading.Tasks.Task.Run(() => { try { callback(health); } catch { } });
+            }
         }
 
         private static void StartWebDependents(Context app, MchatBridge expectedBridge = null)
@@ -295,12 +370,13 @@ namespace AhoChatA
         {
             if (ctx == null) return;
             var app = ctx.ApplicationContext ?? ctx;
-            bool start = false;
             bool missingBridge = false;
             bool existingWeb = false;
+            long generation;
             MchatBridge bridge = null;
             lock (gate)
             {
+                generation = System.Threading.Interlocked.Read(ref _sessionGeneration);
                 if (Bridge == null)
                 {
                     missingBridge = true;
@@ -309,99 +385,36 @@ namespace AhoChatA
                 else if (_web == null)
                 {
                     bridge = Bridge;
+                    // 交给统一启动器：若后台首启还在重试，回调由那个流程收尾；
+                    // 否则这里自己拉起同一套 5 次 / 3 秒策略。
                     if (onDone != null) _webRetryCallbacks.Add(onDone);
-                    if (!_webRetryInProgress)
-                    {
-                        _webRetryInProgress = true;
-                        start = true;
-                    }
                 }
                 else
                     existingWeb = true;
             }
 
-            if (!start)
+            if (bridge != null)
             {
-                if (missingBridge && onDone != null)
-                    System.Threading.Tasks.Task.Run(() => { try { onDone(WebServer.ServiceHealth.NotRunning); } catch { } });
-                else if (existingWeb && onDone != null)
-                    System.Threading.Tasks.Task.Run(() =>
-                    {
-                        WebServer.ServiceHealth h;
-                        try { h = WebServer.ProbeHealth(); } catch { h = WebServer.ServiceHealth.Unresponsive; }
-                        try { onDone(h); } catch { }
-                    });
-                else if (CoreHost.AhoChatA != null && onDone != null)
-                    System.Threading.Tasks.Task.Run(() =>
-                    {
-                        WebServer.ServiceHealth h;
-                        try { h = WebServer.ProbeHealth(); } catch { h = WebServer.ServiceHealth.Unresponsive; }
-                        try { onDone(h); } catch { }
-                    });
+                System.Threading.Tasks.Task.Run(async () =>
+                {
+                    await StartWebServerTracked(app, bridge, generation).ConfigureAwait(false);
+                });
                 return;
             }
 
-            System.Threading.Tasks.Task.Run(() =>
+            if (onDone == null) return;
+            if (missingBridge)
             {
-                lock (webStartGate)
+                System.Threading.Tasks.Task.Run(() => { try { onDone(WebServer.ServiceHealth.NotRunning); } catch { } });
+                return;
+            }
+            if (existingWeb)
+                System.Threading.Tasks.Task.Run(() =>
                 {
-                    WebServer selected = null;
-                try
-                {
-                    for (int attempt = 1; attempt <= 2; attempt++)
-                    {
-                        lock (gate)
-                        {
-                            if (_web != null) { selected = _web; break; }
-                            if (!object.ReferenceEquals(Bridge, bridge)) break;
-                        }
-                        WebServer candidate = null;
-                        try
-                        {
-                            candidate = new WebServer(bridge, app);
-                            candidate.Start();
-                            lock (gate)
-                            {
-                                if (!object.ReferenceEquals(Bridge, bridge) || _web != null)
-                                    Android.Util.Log.Warn("Mchat", "RetryWebServer 放弃发布：Bridge 已更换或服务已存在");
-                                else
-                                {
-                                    _web = candidate;
-                                    selected = candidate;
-                                    candidate = null;
-                                }
-                            }
-                            if (selected != null) break;
-                        }
-                        catch (Exception ex)
-                        {
-                            Android.Util.Log.Error("Mchat", "RetryWebServer 失败 attempt=" + attempt + ": " + ex.ToString());
-                        }
-                        finally
-                        {
-                            try { candidate?.Dispose(); }
-                            catch (Exception ex) { Android.Util.Log.Error("Mchat", "RetryWebServer 清理失败: " + ex.ToString()); }
-                        }
-                        if (attempt < 2) try { System.Threading.Thread.Sleep(250); } catch { }
-                    }
-                    if (selected != null) StartWebDependents(app, bridge);
-                }
-                finally
-                {
-                    System.Collections.Generic.List<Action<WebServer.ServiceHealth>> callbacks;
-                    lock (gate)
-                    {
-                        _webRetryInProgress = false;
-                        callbacks = new System.Collections.Generic.List<Action<WebServer.ServiceHealth>>(_webRetryCallbacks);
-                        _webRetryCallbacks.Clear();
-                    }
-                    WebServer.ServiceHealth health;
-                    try { health = selected != null ? WebServer.ProbeHealth() : WebServer.ServiceHealth.NotRunning; }
-                    catch { health = WebServer.ServiceHealth.Unresponsive; }
-                    foreach (var callback in callbacks) try { callback(health); } catch { }
-                }
-                }
-            });
+                    WebServer.ServiceHealth h;
+                    try { h = WebServer.ProbeHealth(); } catch { h = WebServer.ServiceHealth.Unresponsive; }
+                    try { onDone(h); } catch { }
+                });
         }
 
 
@@ -421,21 +434,31 @@ namespace AhoChatA
         {
             lock (webStartGate)
             {
-                MchatBridge bridge;
-                WebServer web;
                 lock (gate)
                 {
-                    bridge = Bridge;
-                    web = _web;
+                    var bridge = Bridge;
+                    var web = _web;
+                    var prior = _shutdownTask;
+                    // 代际 +1：在途的 3 秒退避重试醒来后会发现自己已经过期，
+                    // 不再释放新会话的闸门，也不再把失败结果通知给新会话的界面。
+                    System.Threading.Interlocked.Increment(ref _sessionGeneration);
+                    System.Threading.Interlocked.Exchange(ref _webStarting, 0);
+                    _webRetryCallbacks.Clear();
                     Bridge = null;
                     _web = null;
                     _webDependentsStarted = false;
                     Host = null;
                     System.Threading.Interlocked.Exchange(ref _bgStarted, 0);
+                    // WebServer.Stop 内部有多处 Wait(2000)/Join(800)，最坏会卡 UI 8 秒以上。
+                    // 状态同步清空，真正的端口释放丢后台；下一次启动会先等这个任务完成。
+                    _shutdownTask = System.Threading.Tasks.Task.Run(() =>
+                    {
+                        try { if (prior != null) prior.Wait(); } catch { }
+                        try { bridge?.Shutdown(); } catch { }
+                        try { MusicSync.Stop(); } catch { }
+                        try { web?.Stop(); web?.Dispose(); } catch { }
+                    });
                 }
-                try { bridge?.Shutdown(); } catch { }
-                try { MusicSync.Stop(); } catch { }
-                try { web?.Stop(); web?.Dispose(); } catch { }
             }
         }
     }

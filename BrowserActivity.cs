@@ -126,7 +126,7 @@ namespace AhoChatA
 
         // 增强功能
         // 广告拦截默认关闭：需要用户在菜单里主动开启（尊重网页原始内容，避免误拦）
-        private bool _adBlockEnabled = false;
+        private volatile bool _adBlockEnabled = false;
         private bool _resourceSniffingEnabled = true;
         private bool _userScriptEnabled = true;
         private bool _blockNetworkImages;
@@ -134,7 +134,7 @@ namespace AhoChatA
         private int _textZoom = 100;
 
 
-        private AdBlockEngine _adBlockEngine;
+        private volatile AdBlockEngine _adBlockEngine;
 
         private OfflinePageSaver _offlineSaver;
 
@@ -249,18 +249,68 @@ namespace AhoChatA
             // Let Android own system-bar layout; the browser adds no navigation-bar spacer or padding.
             Window.ClearFlags(WindowManagerFlags.LayoutNoLimits | WindowManagerFlags.TranslucentNavigation | WindowManagerFlags.TranslucentStatus);
             IosStyle.ApplySystemBars(this);
-            _adBlockEngine = new AdBlockEngine(ApplicationContext);
-            _adBlockEnabled = _adBlockEngine.Enabled;
             LoadBrowserPreferences();
-            // 初始化油猴脚本管理器
-            UserScriptManager.Instance.Init(this);
-            _offlineSaver = new OfflinePageSaver(this);
             BuildUi();
             ApplyBrowserChromeTheme();
-            // 30 天数据清理（只做一次，下载数据不在此列）
-            CleanupOldBrowserData();
             var incoming = Intent?.GetStringExtra(ExtraUrl);
             NewTab(string.IsNullOrEmpty(incoming) ? HomeUrl : incoming, Intent?.GetStringExtra(ExtraTitle));
+            // 规则解析、脚本加载、30 天清理都不参与首帧：后台准备完成后再挂到界面上。
+            // 广告拦截在准备完成前保持关闭，避免 WebView 回调碰到尚未构造的引擎。
+            InitBrowserHeavyAsync();
+        }
+
+        /// <summary>
+        /// 用户提前打开广告拦截相关菜单时按需补齐引擎；启动阶段仍走后台初始化，
+        /// 这里只兜住「还没初始化完就点菜单」的极短窗口，避免空引用。
+        /// </summary>
+        private AdBlockEngine AdBlock()
+        {
+            if (_adBlockEngine == null)
+            {
+                _adBlockEngine = new AdBlockEngine(ApplicationContext);
+                _adBlockEnabled = _adBlockEngine.Enabled;
+            }
+            return _adBlockEngine;
+        }
+
+        /// <summary>启动后马上保存网页时按需补齐；正常启动仍走后台初始化。</summary>
+        private OfflinePageSaver Saver()
+        {
+            if (_offlineSaver == null) _offlineSaver = new OfflinePageSaver(this);
+            return _offlineSaver;
+        }
+
+        /// <summary>浏览器启动时的重活：规则、脚本、离线保存器、历史清理全部放后台线程。</summary>
+        private void InitBrowserHeavyAsync()
+        {
+            Task.Run(() =>
+            {
+                AdBlockEngine engine = null;
+                OfflinePageSaver saver = null;
+                if (_adBlockEngine == null)
+                {
+                    try { engine = new AdBlockEngine(ApplicationContext); }
+                    catch (System.Exception ex) { Log.Warn("Browser", "广告拦截初始化失败: " + ex.Message); }
+                }
+                try { UserScriptManager.Instance.Init(ApplicationContext); }
+                catch (System.Exception ex) { Log.Warn("Browser", "油猴脚本初始化失败: " + ex.Message); }
+                try { saver = new OfflinePageSaver(this); }
+                catch (System.Exception ex) { Log.Warn("Browser", "离线保存初始化失败: " + ex.Message); }
+                // 30 天数据清理（只做一次，下载数据不在此列）
+                try { CleanupOldBrowserData(); } catch { }
+
+                RunOnUiThread(() =>
+                {
+                    if (IsFinishing || IsDestroyed) return;
+                    // 用户可能在初始化完成前就点开拦截菜单并按需建了引擎，不能覆盖他的设置。
+                    if (engine != null && _adBlockEngine == null)
+                    {
+                        _adBlockEngine = engine;
+                        _adBlockEnabled = engine.Enabled;
+                    }
+                    if (saver != null && _offlineSaver == null) _offlineSaver = saver;
+                });
+            });
         }
 
         protected override void OnPause()
@@ -514,7 +564,7 @@ namespace AhoChatA
                 var tab = _saveTab;
                 _saveTab = null;
                 if (tab != null && !tab.Closed && resultCode == Result.Ok && data?.Data != null)
-                    _offlineSaver.SavePage(tab.Web, data.Data);
+                    Saver().SavePage(tab.Web, data.Data);
                 return;
             }
             if (requestCode == ReqUserScriptImport)
@@ -544,7 +594,7 @@ namespace AhoChatA
                             {
                                 string r = line.Trim();
                                 if (string.IsNullOrEmpty(r)) continue;
-                                _adBlockEngine.AddCustomRule(r);
+                                AdBlock().AddCustomRule(r);
                                 n++;
                             }
                             ToastShort(L10n.T("已导入 ") + n + L10n.T(" 条规则"));
@@ -1945,7 +1995,8 @@ window.__mchatDoTranslate=function(lang,onlySel){
             if (tab.Error == null)
             {
                 if (IsHttpUrl(url)) RecordHistory(url, tab.Title);
-                if (_adBlockEnabled) _adBlockEngine.ApplyCosmeticFilters(tab.Web, url);
+                var adEngine = _adBlockEngine;
+                if (_adBlockEnabled && adEngine != null) adEngine.ApplyCosmeticFilters(tab.Web, url);
                 // 每次页面加载完成后重装「统一长按描述」脚本（导航会丢失注入）
                 InstallContentPickJs(tab.Web);
                 if (_browserNight) ApplyPageDarkCss(tab.Web, true);
@@ -2643,12 +2694,13 @@ window.__mchatDoTranslate=function(lang,onlySel){
 
         private void ToggleAdBlock()
         {
+            var engine = AdBlock();
             _adBlockEnabled = !_adBlockEnabled;
-            _adBlockEngine.Enabled = _adBlockEnabled;
+            engine.Enabled = _adBlockEnabled;
             L10n.Toast(this, _adBlockEnabled ? L10n.T("广告拦截已开启") : L10n.T("广告拦截已关闭"), ToastLength.Short).Show();
             if (_adBlockEnabled)
             {
-                _adBlockEngine.ApplyCosmeticFilters(_web, CurrentUrl);
+                engine.ApplyCosmeticFilters(_web, CurrentUrl);
             }
             else
             {
@@ -2943,14 +2995,15 @@ window.__mchatDoTranslate=function(lang,onlySel){
 
         private void ShowAdBlockStats()
         {
-            var blocked = _adBlockEngine.BlockedCount;
-            var cosmetic = _adBlockEngine.CosmeticCount;
-            var subs = _adBlockEngine.GetSubscriptions().Count;
-            var custom = _adBlockEngine.GetCustomRulesList().Count;
+            var engine = AdBlock();
+            var blocked = engine.BlockedCount;
+            var cosmetic = engine.CosmeticCount;
+            var subs = engine.GetSubscriptions().Count;
+            var custom = engine.GetCustomRulesList().Count;
             L10n.Dialog(this)
                 .SetTitle(L10n.T("广告拦截统计"))
                 .SetMessage($"网络请求拦截：{blocked} 次\n元素隐藏注入：{cosmetic} 次\n订阅源：{subs} 个\n自定义规则：{custom} 条")
-                .SetPositiveButton(L10n.T("清零统计"), (d, a) => { _adBlockEngine.ResetStats(); L10n.Toast(this, L10n.T("统计已清零"), ToastLength.Short).Show(); })
+                .SetPositiveButton(L10n.T("清零统计"), (d, a) => { engine.ResetStats(); L10n.Toast(this, L10n.T("统计已清零"), ToastLength.Short).Show(); })
                 .SetNegativeButton(L10n.T("管理规则"), (d, a) => ShowAdBlockRuleManager())
                 .SetNeutralButton(L10n.T("关闭"), (d, a) => { })
                 .Show();
@@ -2985,7 +3038,7 @@ window.__mchatDoTranslate=function(lang,onlySel){
 
         private void ExportAdRules()
         {
-            var rules = _adBlockEngine.GetCustomRulesList();
+            var rules = AdBlock().GetCustomRulesList();
             if (rules.Count == 0) { ToastShort("暂无自定义规则可导出"); return; }
             string text = string.Join("\n", rules);
             try
@@ -3011,7 +3064,7 @@ window.__mchatDoTranslate=function(lang,onlySel){
                     var rule = input.Text?.ToString()?.Trim();
                     if (!string.IsNullOrEmpty(rule))
                     {
-                        _adBlockEngine.AddCustomRule(rule);
+                        AdBlock().AddCustomRule(rule);
                         L10n.Toast(this, L10n.T("规则已添加：") + rule, ToastLength.Short).Show();
                     }
                 })
@@ -3033,7 +3086,7 @@ window.__mchatDoTranslate=function(lang,onlySel){
                     var url = input.Text?.ToString()?.Trim();
                     if (!string.IsNullOrEmpty(url))
                     {
-                        _adBlockEngine.AddSubscription(url);
+                        AdBlock().AddSubscription(url);
                         L10n.Toast(this, L10n.T("订阅源已添加，后台更新中..."), ToastLength.Short).Show();
                     }
                 })
@@ -3043,7 +3096,7 @@ window.__mchatDoTranslate=function(lang,onlySel){
 
         private void ListCustomAdRules()
         {
-            var rules = _adBlockEngine.GetCustomRulesList();
+            var rules = AdBlock().GetCustomRulesList();
             if (rules.Count == 0)
             {
                 L10n.Toast(this, L10n.T("暂无自定义规则"), ToastLength.Short).Show();
@@ -3070,8 +3123,8 @@ window.__mchatDoTranslate=function(lang,onlySel){
                             switch (a2.Which)
                             {
                                 case 0: // 启用/禁用切换
-                                    _adBlockEngine.RemoveCustomRule(rule);
-                                    _adBlockEngine.AddCustomRule(disabled ? realRule : "! " + realRule);
+                                    AdBlock().RemoveCustomRule(rule);
+                                    AdBlock().AddCustomRule(disabled ? realRule : "! " + realRule);
                                     L10n.Toast(this, disabled ? L10n.T("已启用") : L10n.T("已禁用"), ToastLength.Short).Show();
                                     break;
                                 case 1: // 编辑
@@ -3085,15 +3138,15 @@ window.__mchatDoTranslate=function(lang,onlySel){
                                         {
                                             string nr = edit.Text?.ToString()?.Trim();
                                             if (string.IsNullOrEmpty(nr)) return;
-                                            _adBlockEngine.RemoveCustomRule(rule);
-                                            _adBlockEngine.AddCustomRule(disabled ? "! " + nr : nr);
+                                            AdBlock().RemoveCustomRule(rule);
+                                            AdBlock().AddCustomRule(disabled ? "! " + nr : nr);
                                             L10n.Toast(this, L10n.T("已更新"), ToastLength.Short).Show();
                                         })
                                         .SetNegativeButton(L10n.T("取消"), (d3, a3) => { })
                                         .Show();
                                     break;
                                 case 2: // 删除
-                                    _adBlockEngine.RemoveCustomRule(rule);
+                                    AdBlock().RemoveCustomRule(rule);
                                     L10n.Toast(this, L10n.T("已删除"), ToastLength.Short).Show();
                                     break;
                             }
@@ -3108,9 +3161,10 @@ window.__mchatDoTranslate=function(lang,onlySel){
         private void UpdateAdBlockSubscriptions()
         {
             L10n.Toast(this, L10n.T("正在后台更新订阅源..."), ToastLength.Short).Show();
+            var engine = AdBlock();
             Task.Run(async () =>
             {
-                await _adBlockEngine.UpdateSubscriptionsAsync();
+                await engine.UpdateSubscriptionsAsync();
                 RunOnUiThread(() => L10n.Toast(this, L10n.T("订阅源更新完成"), ToastLength.Short).Show());
             });
         }
@@ -3731,7 +3785,9 @@ else {{ document.body.innerHTML = '<div style=color:#fff;padding:20px;text-align
                 var referer = _tab.Url;
                 try { request.RequestHeaders?.TryGetValue("Referer", out referer); } catch { }
 
-                if (_a._adBlockEnabled && _a._adBlockEngine.IsBlocked(url, resourceType, referer ?? _tab.Url))
+                var adEngine = _a._adBlockEngine;
+                if (_a._adBlockEnabled && adEngine != null
+                    && adEngine.IsBlocked(url, resourceType, referer ?? _tab.Url))
                     return new WebResourceResponse("text/plain", "UTF-8", new MemoryStream());
 
                 if (_a._resourceSniffingEnabled)
@@ -4110,7 +4166,7 @@ document.addEventListener('contextmenu',function(e){
             {
                 if (_adBlockEngine == null) _adBlockEngine = new AdBlockEngine(ApplicationContext);
                 if (!_adBlockEnabled) { _adBlockEnabled = true; _adBlockEngine.Enabled = true; }
-                _adBlockEngine.AddCustomRule(rule);
+                AdBlock().AddCustomRule(rule);
                 if (web != null)
                 {
                     string q = "\"" + selector.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";

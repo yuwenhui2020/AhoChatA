@@ -51,8 +51,13 @@ namespace AhoChatA
         public void Init(Android.Content.Context ctx)
         {
             _ctx = ctx?.ApplicationContext;
-            Load();
-            EnsureBuiltIns();
+            // Load 整体替换 _scripts，必须和内置脚本补齐放在同一把锁里，
+            // 否则首屏注入刚好落在两者之间会拿不到内置脚本。
+            lock (_gate)
+            {
+                Load();
+                EnsureBuiltIns();
+            }
         }
 
         /// <summary>

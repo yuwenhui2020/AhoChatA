@@ -295,12 +295,20 @@ namespace AhoChatA
 
         /* ---------------- 一起播放：拉取 + 对齐 ---------------- */
 
-        public static async void Join(string ip, int web, string path, string title, string artist, string name)
+        /// <summary>
+        /// 广播接收器在主线程调用这里：只投递后台任务，不在主线程做 UDP 采样和文件写入。
+        /// </summary>
+        public static void Join(string ip, int web, string path, string title, string artist, string name)
+        {
+            Task.Run(async () => await JoinAsync(ip, web, path, title, artist, name).ConfigureAwait(false));
+        }
+
+        private static async Task JoinAsync(string ip, int web, string path, string title, string artist, string name)
         {
             try
             {
                 Toast(L10n.T("正在从 ") + (name ?? ip) + L10n.T(" 同步音乐…"));
-                var local = await DownloadAsync(ip, web, path);
+                var local = await DownloadAsync(ip, web, path).ConfigureAwait(false);
                 if (local == null) { Toast(L10n.T("同步失败：无法获取音乐文件")); return; }
 
                 // 时钟偏移采样（多次取加权均值）
@@ -315,7 +323,7 @@ namespace AhoChatA
                         offset = offset * 0.6 + r.offset * 0.4;
                         rtt = rtt * 0.6 + r.rtt * 0.4;
                     }
-                    await Task.Delay(30);
+                    await Task.Delay(30).ConfigureAwait(false);
                 }
                 if (!ok) { Toast(L10n.T("同步失败：无法与主播对齐时钟")); return; }
 
@@ -374,7 +382,7 @@ namespace AhoChatA
                 var url = "http://" + ip + ":" + web + "/api/media/stream?path=" + Uri.EscapeDataString(path);
                 using (var cli = new System.Net.WebClient())
                 {
-                    var bytes = await cli.DownloadDataTaskAsync(url);
+                    var bytes = await cli.DownloadDataTaskAsync(url).ConfigureAwait(false);
                     if (bytes == null || bytes.Length == 0) return null;
                     var dir = Path.Combine(Application.Context.FilesDir.AbsolutePath, "music_sync");
                     Directory.CreateDirectory(dir);

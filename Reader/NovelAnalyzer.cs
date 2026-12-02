@@ -148,7 +148,8 @@ namespace AhoChatA.Reader
                 return await ParseBiqugeMomAsync(url, momId, progress).ConfigureAwait(false);
 
             Report(progress, L10n.T("正在匹配书源规则…"));
-            var src = FindSource(url);
+            // FindSource 会同步反序列化整份书源 JSON；放到后台，避免从 UI 调用时卡住按钮。
+            var src = await Task.Run(() => FindSource(url)).ConfigureAwait(false);
             // 只复用真正属于该站点的书源：有些用户书源用宽泛正则匹配到别的站，
             // 拿它的 content 规则抓正文会把导航/按钮一起抓进来。
             if (src != null && !HostMatches(src.BookSourceUrl, url)) src = null;
