@@ -1,9 +1,9 @@
 # AhoChatA
 
-[GitHub 仓库](https://github.com/yuwenhui2020/AhoChatA)
 
 **Ad-hoc Chat for Android**，一个免服务器、免账号、局域网优先的安卓即时通信工具。
 
+[直接下载](https://gh-proxy.org/https://github.com/yuwenhui2020/AhoChatA/blob/main/com.Ahochat.android.apk)
 ## 这是什么
 
 两台手机，或者一部手机和一台电脑，只要在同一 Wi-Fi 下就能互相发现，直接聊天、通话、传文件。没有服务器，没有注册，中间也没有云。
