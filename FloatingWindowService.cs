@@ -23,8 +23,8 @@ namespace AhoChatA
     ///   3) 机器人状态一键切换；
     ///   4) 浮标可任意拖拽；面板与 App 主界面共享同一份消息历史（MchatBridge）。
     ///
-    /// 生命周期协同：浮窗运行期间即使退出 App 主界面，桥接（TCP/UDP 收发）与
-    /// 前台服务也保持存活，从而真正实现「不打开 App 也能预览和收发消息」；
+    /// 生命周期协同：浮窗运行期间即使退出 App 主界面，桥接（TCP/UDP 收发）
+    /// 也保持存活，从而真正实现「不打开 App 也能预览和收发消息」；
     /// 浮窗关闭且 App 已退出时，整体收尾停止。
     /// </summary>
     [Service(Exported = false, Name = "com.ztwl.FloatingWindowService")]
@@ -67,6 +67,15 @@ namespace AhoChatA
         private float touchX, touchY;
         private long touchDownAt;
         private int unread;
+
+        // 悬浮窗内嵌标注 + 三态手势（轻点 / 短拖唤环 / 长按震动后移动）
+        private enum GestureMode { None, Pending, Ring, Move }
+        private GestureMode gesture = GestureMode.None;
+        private bool longPressFired;
+        private float downRawX, downRawY;
+        private FloatDrawOverlay overlay;
+        private Handler gestureHandler;
+        private Java.Lang.Runnable longPressRunnable;
 
         // 缩小图标与展开面板各自独立的位置。
         // 以前两者共用一个 lp.X/Y，于是「图标拖到右下角 → 展开后整个面板被挤到屏幕外」，
@@ -156,14 +165,18 @@ namespace AhoChatA
             }
             catch { }
 
+            try { if (longPressRunnable != null) gestureHandler?.RemoveCallbacks(longPressRunnable); } catch { }
+            longPressRunnable = null;
+            try { overlay?.Dispose(); } catch { }
+            overlay = null;
+
             try { if (root != null) wm?.RemoveView(root); } catch { }
             root = null;
 
-            // App 界面已全部退出：浮窗一关，桥接与前台服务整体收尾
+            // App 界面已全部退出：浮窗一关，桥接整体收尾
             // （原生聊天界面 ChatActivity 存活即算 App 还开着）
             if (!ChatActivity.IsAlive)
             {
-                ChatForegroundService.Stop(this);
                 try { MchatBridge.Current?.Shutdown(); } catch { }
             }
             base.OnDestroy();
@@ -271,6 +284,17 @@ namespace AhoChatA
             {
                 Android.Util.Log.Error("FloatWin", $"添加浮窗失败(可能未授权悬浮窗权限): {ex.Message}");
                 StopSelf();
+            }
+
+            // 悬浮窗内嵌标注浮层（透明画布 + 方向工具环），不共享、不常驻占触摸
+            try
+            {
+                overlay = new FloatDrawOverlay(this);
+                gestureHandler = new Handler(Looper.MainLooper);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("FloatWin", "标注浮层初始化失败：" + ex.Message);
             }
         }
 
@@ -693,6 +717,13 @@ namespace AhoChatA
 
         /* ===================== 拖拽 / 点击 ===================== */
 
+        /// <summary>
+        /// 悬浮窗图标三态手势（用户约定）：
+        ///   1) 轻点不拖（&lt;400ms）→ 展开聊天面板；
+        ///   2) 短按拖动（未按满 1 秒）→ 按拖动方向唤出标注工具环，手指拖选，松手自动选中；
+        ///   3) 按住满 1 秒（震动反馈）→ 进入移动模式，此后拖动才移动悬浮窗图标。
+        /// 一旦进入短拖唤环，本次手势就锁定为选工具，不再移动窗口；长按触发后同理不再唤环。
+        /// </summary>
         public bool OnTouch(View v, MotionEvent e)
         {
             switch (e.Action)
@@ -700,23 +731,74 @@ namespace AhoChatA
                 case MotionEventActions.Down:
                     initX = lp.X;
                     initY = lp.Y;
-                    touchX = e.RawX;
-                    touchY = e.RawY;
+                    touchX = downRawX = e.RawX;
+                    touchY = downRawY = e.RawY;
                     touchDownAt = System.Environment.TickCount;
                     dragging = false;
+                    longPressFired = false;
+                    gesture = GestureMode.Pending;
+
+                    // 1 秒后若仍在原地（未进入唤环 / 移动）→ 震动并进入移动模式
+                    CancelLongPress();
+                    longPressRunnable = new Java.Lang.Runnable(() =>
+                    {
+                        if (gesture != GestureMode.Pending) return;
+                        longPressFired = true;
+                        gesture = GestureMode.Move;
+                        VibrateTick();
+                    });
+                    try { gestureHandler?.PostDelayed(longPressRunnable, 1000); } catch { }
                     return true;
 
                 case MotionEventActions.Move:
                     {
                         float dx = e.RawX - touchX;
                         float dy = e.RawY - touchY;
-                        if (Math.Abs(dx) > 6 || Math.Abs(dy) > 6) dragging = true;
-                        if (dragging)
+
+                        if (gesture == GestureMode.Pending)
                         {
+                            // 超过阈值才算拖动，避免手抖误触发
+                            if (Math.Abs(dx) <= 8 && Math.Abs(dy) <= 8) return true;
+                            CancelLongPress();
+
+                            if (longPressFired)
+                            {
+                                // 理论上不会发生：长按在定时器里已切到 Move
+                                gesture = GestureMode.Move;
+                            }
+                            else
+                            {
+                                // 短拖 → 唤出方向工具环，本次手势锁定为拖选
+                                gesture = GestureMode.Ring;
+                                if (overlay != null)
+                                {
+                                    // 若上一次选中了「颜色」工具、色块环仍在待选，保持它、
+                                    // 直接进入拖选，不要重置回工具环。
+                                    if (!(overlay.IsRingVisible && overlay.ColorMode))
+                                    {
+                                        int[] c = IconCenter();
+                                        var dir = Math.Abs(dx) >= Math.Abs(dy)
+                                            ? (dx < 0 ? FloatDrawOverlay.Direction.Left : FloatDrawOverlay.Direction.Right)
+                                            : (dy < 0 ? FloatDrawOverlay.Direction.Top : FloatDrawOverlay.Direction.Bottom);
+                                        overlay.ShowRing(c[0], c[1], dir, false);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (gesture == GestureMode.Ring)
+                        {
+                            // 拖选：高亮手指下的圆形图标（工具环 / 色块环）
+                            overlay?.HighlightAt(e.RawX, e.RawY);
+                            return true;
+                        }
+
+                        if (gesture == GestureMode.Move)
+                        {
+                            dragging = true;
                             lp.X = initX + (int)dx;
                             lp.Y = initY + (int)dy;
                             ClampActive();
-                            // 拖哪个状态就记哪个位置：图标与面板互不影响
                             if (expanded) { panelX = lp.X; panelY = lp.Y; }
                             else { iconX = lp.X; iconY = lp.Y; }
                             try { wm.UpdateViewLayout(root, lp); } catch { }
@@ -725,21 +807,112 @@ namespace AhoChatA
                     }
 
                 case MotionEventActions.Up:
-                    // 轻点（未拖动且时间短）→ 只在**收起状态**下展开。
-                    // 展开后不再「点空白就收起」：以前那样点偏一点就整个面板消失，
-                    // 很像卡死；收起只认标题栏那个「—」按钮。
-                    if (!dragging && System.Environment.TickCount - touchDownAt < 400)
+                    CancelLongPress();
+                    if (gesture == GestureMode.Ring)
                     {
+                        // 松手即选中当前高亮项；选色后环会原地变成色块环，本手势到此结束
+                        var tool = overlay?.SelectAt(e.RawX, e.RawY);
+                        if (tool.HasValue) ApplyOverlayTool(tool.Value);
+                    }
+                    else if (gesture == GestureMode.Move)
+                    {
+                        if (dragging) SavePos();
+                    }
+                    else if (gesture == GestureMode.Pending &&
+                             System.Environment.TickCount - touchDownAt < 400)
+                    {
+                        // 轻点：只在收起状态展开（展开后收起只认「—」按钮）
                         if (!expanded) ExpandPanel();
                     }
-                    else if (dragging)
-                        SavePos();
+                    gesture = GestureMode.None;
+                    dragging = false;
                     return true;
 
                 case MotionEventActions.Cancel:
+                    CancelLongPress();
+                    // 中断时收起可能残留的工具环，标注态保留
+                    if (gesture == GestureMode.Ring) overlay?.HideRing();
+                    gesture = GestureMode.None;
+                    dragging = false;
                     return true;
             }
             return false;
+        }
+
+        private void CancelLongPress()
+        {
+            try { if (longPressRunnable != null) gestureHandler?.RemoveCallbacks(longPressRunnable); } catch { }
+            longPressRunnable = null;
+        }
+
+        private void VibrateTick()
+        {
+            try
+            {
+                var vib = (Vibrator)GetSystemService(VibratorService);
+                if (vib != null && vib.HasVibrator)
+                {
+                    if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+                        vib.Vibrate(VibrationEffect.CreateOneShot(60, VibrationEffect.DefaultAmplitude));
+                    else
+                        vib.Vibrate(60);
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>悬浮窗图标中心的屏幕坐标（Gravity=Top|Start，lp.X/Y 即左上角）。</summary>
+        private int[] IconCenter()
+        {
+            int size = Dp(26);
+            return new[] { lp.X + size / 2, lp.Y + size / 2 };
+        }
+
+        /// <summary>执行工具环选中的工具动作。</summary>
+        private void ApplyOverlayTool(FloatDrawOverlay.Tool tool)
+        {
+            if (overlay == null) return;
+            switch (tool)
+            {
+                case FloatDrawOverlay.Tool.Float:
+                    // 悬浮窗图标：退出标注（若正在标注），回到普通悬浮窗
+                    if (overlay.IsDrawing) overlay.ExitDraw();
+                    break;
+                case FloatDrawOverlay.Tool.Pen:
+                    // 画笔：再次拖选同一工具即切换退出（用户选择「再拖选一次切换」）
+                    if (overlay.IsDrawing && !overlay.IsEraser) overlay.ExitDraw();
+                    else { overlay.EnterDraw(false); BringOverlayToFront(); }
+                    break;
+                case FloatDrawOverlay.Tool.Eraser:
+                    if (!overlay.IsDrawing) { overlay.EnterDraw(true); BringOverlayToFront(); }
+                    else overlay.SetEraser();
+                    break;
+                case FloatDrawOverlay.Tool.Color:
+                    // 颜色：SelectAt 已把环切成色块环，等下一次拖选；若未在标注则先开画布
+                    if (!overlay.IsDrawing) { overlay.EnterDraw(false); BringOverlayToFront(); }
+                    break;
+                case FloatDrawOverlay.Tool.Trash:
+                    overlay.Clear();
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// 标注画布与工具环是后加的独立窗口，默认层级高于悬浮窗图标。
+        /// 进入标注后把悬浮窗 root 重新置顶，保证图标仍可点击（否则无法再拖选退出）。
+        /// </summary>
+        private void BringOverlayToFront()
+        {
+            if (root == null || wm == null) return;
+            try
+            {
+                wm.RemoveView(root);
+                wm.AddView(root, lp);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("FloatWin", "浮层置顶失败：" + ex.Message);
+            }
         }
 
         /* ===================== 面板展开 / 收起 ===================== */

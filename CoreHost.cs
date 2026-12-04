@@ -13,7 +13,7 @@ namespace AhoChatA
     /// 重构前：一切都在 MainActivity 里创建，而 MainActivity 是一个 WebView 容器，
     /// 于是「App = 一个网页」；网页不加载，聊天就不存在。
     ///
-    /// 重构后：桥接、消息仓库、AhoChatA 服务、文件共享、前台服务由 CoreHost 统一持有，
+    /// 重构后：桥接、消息仓库、AhoChatA 服务、文件共享由 CoreHost 统一持有，
     /// 与任何界面无关：
     ///   · ChatActivity（原生聊天界面）是 App 的入口，不创建 WebView；
     ///   · MainActivity（网页端）按需打开，把自己的 WebView 挂到同一个 Bridge 上，
@@ -151,7 +151,7 @@ namespace AhoChatA
         }
 
         /// <summary>
-        /// 只用 Context 拉起后台（开机自启 / 前台服务被系统重启时用，没有 Activity）。
+        /// 只用 Context 拉起后台（开机自启 / 通知快捷回复时用，没有 Activity）。
         /// 幂等：已启动则直接返回。
         /// </summary>
         public static void EnsureBackground(Context ctx)
@@ -172,7 +172,7 @@ namespace AhoChatA
         /// <summary>把后台服务丢到子线程；重复调用是安全的（内部有幂等保护）。</summary>
         private static void StartBackgroundServicesDeferred(Context ctx)
         {
-            // Interlocked 幂等：ChatForegroundService.OnCreate 与 ChatActivity.OnCreate
+            // Interlocked 幂等：BootReceiver 与 ChatActivity.OnCreate
             // 可能并发进入，原来的 bool 判断在锁外会重复拉起整套服务。
             if (System.Threading.Interlocked.CompareExchange(ref _bgStarted, 1, 0) != 0) return;
             Perf.Mark("→ 后台启动服务");
@@ -195,7 +195,7 @@ namespace AhoChatA
         }
 
         /// <summary>
-        /// 后台服务：前台通知、内置网页端、统一 HTTP 入口（7790 + HTTPS 7791）、
+        /// 后台服务：内置网页端、统一 HTTP 入口（7790 + HTTPS 7791）、
         /// 文件共享（FTP）、短信监听、局域网发现 + qaul 节点。
         /// 放到子线程跑，避免拖慢冷启动首屏。
         /// </summary>
@@ -203,10 +203,6 @@ namespace AhoChatA
         {
             var app = ctx.ApplicationContext ?? ctx;
             var startupBridge = Bridge;
-
-            // 常驻前台服务：后台收消息 + 音乐后台播放。必须最先且很快。
-            try { ChatForegroundService.Start(app); } catch { }
-            Perf.Mark("后台：前台服务已启动");
 
             // ===== 关键修复：局域网发现 与 AhoChatA 服务并行，互不阻塞 =====
             // 以前二者串在同一条后台线程上，且 WebServer 排在前面：构造期同步解压

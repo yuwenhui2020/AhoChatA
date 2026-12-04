@@ -180,7 +180,6 @@
     <Compile Include="BootReceiver.cs" />
     <Compile Include="AutoStartHelper.cs" />
     <Compile Include="AppHostBridge.cs" />
-    <Compile Include="ChatForegroundService.cs" />
     <Compile Include="NotificationRelayService.cs" />
     <Compile Include="WebServer.cs" />
     <Compile Include="WebServer.Gateway.cs" />
@@ -240,6 +239,7 @@
     <Compile Include="Reader\ReaderLibrary.cs" />
     <Compile Include="Reader\NovelAnalyzer.cs" />
     <Compile Include="FloatingWindowService.cs" />
+    <Compile Include="FloatDrawOverlay.cs" />
     <Compile Include="ScreenDrawService.cs" />
     <Compile Include="ScreenDrawReceiver.cs" />
     <Compile Include="DrawView.cs" />

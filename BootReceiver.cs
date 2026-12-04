@@ -34,7 +34,6 @@ namespace AhoChatA
                 }
                 CoreHost.Preinit(context);
                 CoreHost.EnsureBackground(context);
-                try { ChatForegroundService.Start(context); } catch { }
                 try
                 {
                     var dns = DnsCore.DnsManager.Instance;

@@ -13,8 +13,7 @@ namespace AhoChatA
     /// 局域网文件共享总控：
     ///   1) 维护共享根目录（FTP 与网页共享共用同一个目录）
     ///   2) 启动/停止 2121 端口的匿名 FTP 服务
-    ///   3) 读取当前 WiFi 本机 IP，并把「IP + 端口」刷新到常驻通知上
-    ///   4) 监听网络变化，WiFi 断开/重连时自动更新通知（未连 WiFi 时不显示 IP）
+    ///   3) 读取当前 WiFi 本机 IP，向网页端提供共享地址摘要
     /// </summary>
     public static class LanShareService
     {
@@ -49,11 +48,10 @@ namespace AhoChatA
         }
 
         private static FtpServer ftp;
-        private static LanShareNetReceiver receiver;
         private static Context appContext;
         private static readonly object Sync = new object();
 
-        /// <summary>启动文件共享（FTP）并刷新常驻通知。</summary>
+        /// <summary>启动文件共享（FTP）。</summary>
         public static void Start(Context context)
         {
             try
@@ -81,8 +79,6 @@ namespace AhoChatA
                     if (!ftp.Running) ftp.Start();
                 }
 
-                RegisterReceiver(appContext);
-                RefreshNotification(appContext);
             }
             catch (Exception ex)
             {
@@ -90,7 +86,7 @@ namespace AhoChatA
             }
         }
 
-        /// <summary>停止 FTP 服务并注销网络监听。</summary>
+        /// <summary>停止 FTP 服务。</summary>
         public static void Stop(Context context = null)
         {
             try
@@ -102,12 +98,6 @@ namespace AhoChatA
                         ftp.Stop();
                         ftp = null;
                     }
-                }
-
-                if (receiver != null && appContext != null)
-                {
-                    try { appContext.UnregisterReceiver(receiver); } catch { }
-                    receiver = null;
                 }
             }
             catch (Exception ex)
@@ -226,7 +216,6 @@ namespace AhoChatA
                         if (!ftp.Running) ftp.Start();
                     }
                 }
-                RefreshNotification(appContext);
             }
             catch (Exception ex)
             {
@@ -297,36 +286,6 @@ namespace AhoChatA
             return !string.IsNullOrEmpty(GetWifiIp(context));
         }
 
-        /* ===================== 通知 ===================== */
-
-        /// <summary>把「IP + 端口」写进常驻通知；未连 WiFi 时不显示 IP。</summary>
-        public static void RefreshNotification(Context context = null)
-        {
-            try
-            {
-                var ctx = context ?? appContext;
-                if (ctx == null) return;
-
-                string ip = GetWifiIp(ctx);
-                string text;
-                if (!string.IsNullOrEmpty(ip))
-                {
-                    text = "IP " + ip + " · FTP " + FtpPort + L10n.T(" · 网页 ") + WebServer.ExternalPortActual;
-                }
-                else
-                {
-                    // 未连接 WiFi：按需求不显示 IP
-                    text = L10n.T("未连接 WiFi · FTP ") + FtpPort + L10n.T(" · 网页 ") + WebServer.ExternalPortActual;
-                }
-
-                ChatForegroundService.UpdateNetwork(ctx, text);
-            }
-            catch (Exception ex)
-            {
-                Android.Util.Log.Warn("LanShare", "刷新共享通知失败: " + ex.Message);
-            }
-        }
-
         /// <summary>给前端/调试用的共享信息摘要。</summary>
         public static string Describe(Context context = null)
         {
@@ -336,35 +295,5 @@ namespace AhoChatA
                 : "http://" + ip + ":" + WebServer.ExternalPortActual + "/file (FTP " + ip + ":" + FtpPort + ")";
         }
 
-        /* ===================== 网络变化监听 ===================== */
-
-        private static void RegisterReceiver(Context ctx)
-        {
-            try
-            {
-                if (receiver != null) return;
-                receiver = new LanShareNetReceiver();
-                var filter = new IntentFilter();
-                filter.AddAction(ConnectivityManager.ConnectivityAction);
-                filter.AddAction("android.net.wifi.WIFI_STATE_CHANGED");
-                filter.AddAction("android.net.wifi.STATE_CHANGE");
-                ctx.RegisterReceiver(receiver, filter);
-            }
-            catch (Exception ex)
-            {
-                Android.Util.Log.Warn("LanShare", "注册网络监听失败: " + ex.Message);
-            }
-        }
-    }
-
-    /// <summary>网络变化时刷新常驻通知（WiFi 断开/连上后 IP 会变）。</summary>
-    [BroadcastReceiver(Enabled = true, Exported = false)]
-    public class LanShareNetReceiver : BroadcastReceiver
-    {
-        public override void OnReceive(Context context, Intent intent)
-        {
-            try { LanShareService.RefreshNotification(context); }
-            catch { }
-        }
     }
 }

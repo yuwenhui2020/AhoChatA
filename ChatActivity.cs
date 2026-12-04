@@ -68,7 +68,7 @@ namespace AhoChatA
         private string _headerAccess;
 
         // 切换语言需要 Recreate 才能用新语言重新构建全部动态文案，但 Recreate 会走
-        // OnDestroy → CoreHost.Shutdown()，把 Bridge / WebServer / 前台服务全部拆掉再
+        // OnDestroy → CoreHost.Shutdown()，把 Bridge / WebServer 全部拆掉再
         // 在主线程重建（真机实测多花 30ms 构造 + 后台服务整轮重启，界面明显顿一下）。
         // 这个标志让「重建界面」与「退出 App」彻底分开：只在后者才真正 Shutdown。
         private static bool _recreateKeepCore;
@@ -930,14 +930,13 @@ namespace AhoChatA
 
             // 只有「真正退出」才拆核心服务。切语言的 Recreate 只是换一套视图，
             // 若在这里 Shutdown，新界面就得在主线程重建 Bridge 并重启 WebServer、
-            // 前台服务、FTP、Bridge.Start——真机实测这一整轮重启就是切换后那阵卡顿，
+            // FTP、Bridge.Start——真机实测这一整轮重启就是切换后那阵卡顿，
             // 还会打断正在进行的传输与播放。
             bool keepCore = _recreateKeepCore || IsChangingConfigurations || FloatingWindowService.IsRunning;
             try
             {
                 if (!keepCore)
                 {
-                    try { ChatForegroundService.Stop(this); } catch { }
                     try { LanShareService.Stop(this); } catch { }
                     try { CoreHost.Shutdown(); } catch { }
                 }
@@ -3630,7 +3629,6 @@ namespace AhoChatA
                     int removed = 0;
                     try { removed = bridge?.RemoveNonDefaultChannels() ?? 0; } catch { }
                     try { CoreHost.Shutdown(); } catch { }
-                    try { ChatForegroundService.Stop(this); } catch { }
                     L10n.Toast(this, L10n.T("已移除 ") + removed + L10n.T(" 个频道，正在退出"), ToastLength.Short).Show();
                     try { FinishAffinity(); } catch { }
                 })

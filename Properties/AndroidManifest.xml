@@ -104,12 +104,6 @@
         android:usesCleartextTraffic="true"
 		android:theme="@style/AppTheme.NoActionBar">
 
-		<!-- 常驻前台服务：保证音乐后台播放不被系统杀掉，并持续接收局域网消息 -->
-		<service
-			android:name="com.ztwl.ChatForegroundService"
-			android:exported="false"
-			android:foregroundServiceType="mediaPlayback|dataSync" />
-
 		<!-- 悬浮窗服务：浮标快速预览/收发消息与媒体控制（需 SYSTEM_ALERT_WINDOW 权限） -->
 		<service
 			android:name="com.ztwl.FloatingWindowService"

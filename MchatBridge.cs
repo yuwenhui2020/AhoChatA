@@ -447,7 +447,7 @@ namespace AhoChatA
         /// 把一条「系统通知」作为普通聊天消息直接自动广播出去。
         /// text 需调用方按 "应用名称:消息标题:消息内容" 格式拼好。
         /// 通过复用 SendMessage 的内部逻辑，确保写入历史并被局域网广播。
-        /// 即便 app 在后台，SendMessage 的广播线程仍在工作（前台服务保活）。
+        /// 即便 app 在后台，只要进程仍存活，SendMessage 的广播线程仍在工作。
         /// </summary>
         public void SendPlainText(string text)
         {
@@ -8563,7 +8563,7 @@ namespace AhoChatA
                 var filter = new IntentFilter();
                 filter.AddAction(Intent.ActionScreenOff);
                 filter.AddAction(Intent.ActionScreenOn);
-                // 用 ApplicationContext 注册：ChatActivity 销毁后悬浮窗/前台服务还在跑，
+                // 用 ApplicationContext 注册：ChatActivity 销毁后悬浮窗还在跑，
                 // 挂在 Activity 上会随界面一起失效（还会泄漏 Activity）。
                 var app = context.ApplicationContext ?? context;
                 app.RegisterReceiver(screenReceiver, filter);

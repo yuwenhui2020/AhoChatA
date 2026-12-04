@@ -336,7 +336,7 @@ window.Media = (function () {
 
     var els = {};
     var audioState = { lyrics: [], activeIndex: -1 };
-    // 当前曲目信息，用于同步到常驻通知与系统媒体中心
+    // 当前曲目信息，用于同步到系统媒体中心
     var nowPlaying = { title: '', artist: '', active: false };
 
     // 播放列表：聊天中的音乐消息在渲染时会注册进来，
@@ -364,8 +364,8 @@ window.Media = (function () {
     }
 
     /**
-     * 把播放状态同步给原生：常驻前台服务据此刷新通知栏并保持进程存活，
-     * 从而实现「切到后台 / 锁屏后音乐继续播放」。
+     * 把播放状态同步给系统媒体中心（锁屏/耳机按键/mediaSession），
+     * 原生侧保留空接口以兼容旧调用。
      * @param {boolean} playing 是否正在播放
      * @param {boolean} [release] 是否结束播放会话（关闭播放器 / 停止）
      */
@@ -446,7 +446,7 @@ window.Media = (function () {
         });
         els.audio.addEventListener('ended', function () { syncPlayback(false); });
 
-        // 通知栏播放控制回调（由原生 ChatForegroundService 转发）
+        // 播放控制回调（兼容旧调用；常驻通知已移除，保留接口避免其它调用点报错）
         window.__mediaCommand = function (cmd) {
             if (cmd === 'toggle') {
                 if (els.audio.paused) els.audio.play().catch(function () {});
@@ -576,8 +576,8 @@ window.Media = (function () {
         if (!node || !node.classList.contains('show')) return;
         node.classList.remove('show');
         if (id === 'videoPlayer') { els.video.pause(); els.video.removeAttribute('src'); els.video.load(); }
-        // 音乐播放器只收起界面、不停止播放：关闭后仍在后台继续放，
-        // 由常驻通知栏按钮或再次点击音乐卡片控制。
+        // 音乐播放器只收起界面、不停止播放：关闭后仍在当前页面继续放，
+        // 再次点击音乐卡片可重新打开控制界面。
         window.App && window.App.popOverlay(id);
     }
 

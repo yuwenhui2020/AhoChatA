@@ -187,7 +187,7 @@ window.Bridge = (function () {
         },
 
         /**
-         * 把播放状态同步给原生常驻通知，使音乐切后台后继续播放且可从通知栏控制。
+         * 把播放状态同步给原生（保留兼容接口；常驻通知已移除，原生侧为空实现）。
          * @param {string} title  歌名
          * @param {string} artist 艺术家
          * @param {boolean} playing 是否正在播放

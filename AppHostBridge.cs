@@ -52,8 +52,8 @@ namespace AhoChatA
         }
 
         /// <summary>
-        /// 供原生各处复用的剪贴板写入。Android 10+ 后台应用无法写剪贴板，
-        /// 但本应用挂了前台服务，属于「有前台服务的应用」，写入依然生效。
+        /// 供原生各处复用的剪贴板写入。Android 10+ 后台写剪贴板需应用处于前台，
+        /// 这里在主线程调用，失败时仅记录日志，不影响消息主流程。
         /// </summary>
         public static void CopyText(Context context, string text)
         {
@@ -71,30 +71,14 @@ namespace AhoChatA
         }
 
         /// <summary>
-        /// 同步网页端播放状态到常驻通知，使音乐在后台继续播放且可从通知栏控制。
+        /// 兼容网页端旧调用：常驻通知已移除，这里保留空实现，避免 JS 侧报错。
+        /// 网页内音乐的系统媒体中心状态由 media.js 自己通过 navigator.mediaSession 维护。
         /// </summary>
         [Java.Interop.Export("updatePlayback")]
         [JavascriptInterface]
         public void UpdatePlayback(string title, string artist, bool playing, bool active)
         {
-            try
-            {
-                if (active)
-                {
-                    ChatForegroundService.Update(activity,
-                        string.IsNullOrEmpty(title) ? L10n.T("正在播放") : title,
-                        string.IsNullOrEmpty(artist) ? L10n.T("聊天") : artist,
-                        playing, true);
-                }
-                else
-                {
-                    ChatForegroundService.Update(activity, L10n.T("聊天"), L10n.T("正在后台接收消息"), false, false);
-                }
-            }
-            catch (Exception ex)
-            {
-                Android.Util.Log.Warn("Playback", $"更新播放状态失败: {ex.Message}");
-            }
+            // no-op：保留 JS Bridge 接口兼容，不再刷新任何通知栏内容。
         }
 
         /// <summary>返回网页端访问地址（ip:port），供前端在引导 UI 中展示局域网访问入口。</summary>

@@ -236,7 +236,6 @@ namespace AhoChatA
                     {
                         // 冷启动兜底：先把整套后台栈拉起来（Preinit 只建 Bridge，不起通道）
                         try { CoreHost.EnsureBackground(appCtx); } catch { }
-                        try { ChatForegroundService.Start(appCtx); } catch { }
 
                         // 优先用 Current（构造即赋值，最可靠），再退到 CoreHost.Bridge。
                         // SendReplyToConv 内部保证「先落库进会话，再尽力发送」，
