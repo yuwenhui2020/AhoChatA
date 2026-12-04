@@ -189,11 +189,31 @@ namespace AhoChatA
             _ringAdded = false;
         }
 
-        /// <summary>手指移动时高亮命中的圆形图标，返回命中索引（-1 无）。</summary>
+        // 工具环窗口受状态栏/刘海影响，其屏幕原点不一定是 (0,0)
+        // （真机 dump：mFrame=[0,96][1080,2340]）。绘制坐标是相对窗口的局部坐标，
+        // 而悬浮窗图标传来的 MotionEvent.RawX/RawY 是屏幕绝对坐标，两者差一个顶部 inset。
+        // 命中检测必须先换算，否则高亮与点击都会整体偏移一个状态栏高度，点 A 选中 B。
+        private readonly int[] _ringLoc = new int[2];
+
+        private void ScreenToRing(float sx, float sy, out float lx, out float ly)
+        {
+            int ox = 0, oy = 0;
+            if (_ringAdded)
+            {
+                try { _ring.GetLocationOnScreen(_ringLoc); ox = _ringLoc[0]; oy = _ringLoc[1]; }
+                catch { }
+            }
+            lx = sx - ox;
+            ly = sy - oy;
+        }
+
+        /// <summary>手指移动时高亮命中的圆形图标，x/y 为屏幕绝对坐标，返回命中索引（-1 无）。</summary>
         public int HighlightAt(float x, float y)
         {
             if (!_ringAdded) return -1;
-            int idx = _ring.Hit(x, y);
+            float lx, ly;
+            ScreenToRing(x, y, out lx, out ly);
+            int idx = _ring.Hit(lx, ly);
             _ring.SetHighlight(idx);
             return idx;
         }
@@ -206,7 +226,9 @@ namespace AhoChatA
         public Tool? SelectAt(float x, float y)
         {
             if (!_ringAdded) return null;
-            return SelectIndex(_ring.Hit(x, y));
+            float lx, ly;
+            ScreenToRing(x, y, out lx, out ly);
+            return SelectIndex(_ring.Hit(lx, ly));
         }
 
         /// <summary>工具环点击回调：点中图标/色块直接选中；点空白处关闭菜单。</summary>
@@ -458,7 +480,9 @@ namespace AhoChatA
                         case MotionEventActions.Up:
                             if (!_downInside) break;
                             _downInside = false;
-                            int idx = _v.Hit(e.RawX, e.RawY);
+                            // 事件来自 RingView 自身，GetX/GetY 即窗口局部坐标，
+                            // 与绘制用的 _xs/_ys 同一坐标系；用 RawX/RawY 会偏一个状态栏高度
+                            int idx = _v.Hit(e.GetX(), e.GetY());
                             if (idx < 0) _v._onDismiss?.Invoke();
                             else _v._onPick?.Invoke(idx);
                             break;
