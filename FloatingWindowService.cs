@@ -290,6 +290,8 @@ namespace AhoChatA
             try
             {
                 overlay = new FloatDrawOverlay(this);
+                // 拖选松手没命中时菜单保留，用户可二次点击图标/色块选中
+                overlay.SetToolPickCallback(tool => ApplyOverlayTool(tool));
                 gestureHandler = new Handler(Looper.MainLooper);
             }
             catch (Exception ex)
@@ -719,9 +721,10 @@ namespace AhoChatA
 
         /// <summary>
         /// 悬浮窗图标三态手势（用户约定）：
-        ///   1) 轻点不拖（&lt;400ms）→ 展开聊天面板；
-        ///   2) 短按拖动（未按满 1 秒）→ 按拖动方向唤出标注工具环，手指拖选，松手自动选中；
-        ///   3) 按住满 1 秒（震动反馈）→ 进入移动模式，此后拖动才移动悬浮窗图标。
+        ///   1) 轻点不拖（&lt;200ms）→ 展开聊天面板；
+        ///   2) 短按拖动（未按满 200ms）→ 按拖动方向唤出一排标注工具，拖选松手选中；
+        ///      松手没命中时菜单保留，可再直接点击图标/色块选中（含颜色二次点选）；
+        ///   3) 按住满 200ms（震动反馈）→ 进入移动模式，此后拖动才移动悬浮窗图标。
         /// 一旦进入短拖唤环，本次手势就锁定为选工具，不再移动窗口；长按触发后同理不再唤环。
         /// </summary>
         public bool OnTouch(View v, MotionEvent e)
@@ -738,7 +741,7 @@ namespace AhoChatA
                     longPressFired = false;
                     gesture = GestureMode.Pending;
 
-                    // 1 秒后若仍在原地（未进入唤环 / 移动）→ 震动并进入移动模式
+                    // 按住 200ms 不动 → 震动并进入移动模式（时间再长也不重复触发）
                     CancelLongPress();
                     longPressRunnable = new Java.Lang.Runnable(() =>
                     {
@@ -747,7 +750,7 @@ namespace AhoChatA
                         gesture = GestureMode.Move;
                         VibrateTick();
                     });
-                    try { gestureHandler?.PostDelayed(longPressRunnable, 1000); } catch { }
+                    try { gestureHandler?.PostDelayed(longPressRunnable, 200); } catch { }
                     return true;
 
                 case MotionEventActions.Move:
@@ -913,6 +916,8 @@ namespace AhoChatA
             {
                 Android.Util.Log.Warn("FloatWin", "浮层置顶失败：" + ex.Message);
             }
+            // 画布/浮标置顶后会把工具环压到下面（色块看得见却点不到），再抬回来
+            try { overlay?.BringRingToFront(); } catch { }
         }
 
         /* ===================== 面板展开 / 收起 ===================== */

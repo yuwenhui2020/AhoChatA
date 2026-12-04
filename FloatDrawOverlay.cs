@@ -54,6 +54,10 @@ namespace AhoChatA
         private int _anchorX, _anchorY;
         private Direction _dir;
 
+        /// <summary>工具环被点击选中后通知外部执行动作（拖选/点选共用）。</summary>
+        private Action<Tool> _toolPicked;
+        public void SetToolPickCallback(Action<Tool> cb) { _toolPicked = cb; }
+
         public bool IsDrawing { get; private set; }
         public bool IsEraser { get; private set; }
         public bool IsRingVisible { get { return _ringAdded; } }
@@ -82,12 +86,13 @@ namespace AhoChatA
                 (Android.Graphics.Format)(-3))   // Translucent
             { Gravity = GravityFlags.Top | GravityFlags.Start, X = 0, Y = 0 };
 
-            // 工具环窗口：全屏、透明、NotTouchModal —— 只画图标，触摸穿透给悬浮窗图标
-            _ring = new RingView(ctx);
+            // 工具环窗口：全屏透明，接收点击 —— 拖选松手没命中时菜单保持显示，
+            // 用户可再次直接点击图标/色块完成选择，不必重新拖。
+            _ring = new RingView(ctx, OnRingPick, HideRing);
             _lpRing = new WindowManagerLayoutParams(
                 WindowManagerLayoutParams.MatchParent, WindowManagerLayoutParams.MatchParent,
                 _type,
-                WindowManagerFlags.NotFocusable | WindowManagerFlags.NotTouchModal | WindowManagerFlags.LayoutNoLimits,
+                WindowManagerFlags.NotFocusable | WindowManagerFlags.LayoutNoLimits,
                 (Android.Graphics.Format)(-3))
             { Gravity = GravityFlags.Top | GravityFlags.Start, X = 0, Y = 0 };
         }
@@ -159,13 +164,21 @@ namespace AhoChatA
             try
             {
                 if (!_ringAdded) { _wm.AddView(_ring, _lpRing); _ringAdded = true; }
-                else _ring.Invalidate();
+                else BringRingToFront();   // 必须置顶：全屏标注画布会挡住色块点击
             }
             catch (Exception ex)
             {
                 Android.Util.Log.Warn("FloatDraw", "添加工具环失败：" + ex.Message);
                 _ringAdded = false;
             }
+        }
+
+        /// <summary>把工具环重新置顶到所有浮层之上，保证色块/图标一定点得到。</summary>
+        public void BringRingToFront()
+        {
+            if (!_ringAdded) return;
+            try { _wm.RemoveView(_ring); _wm.AddView(_ring, _lpRing); }
+            catch (Exception ex) { Android.Util.Log.Warn("FloatDraw", "工具环置顶失败：" + ex.Message); }
         }
 
         public void HideRing()
@@ -188,12 +201,25 @@ namespace AhoChatA
         /// <summary>
         /// 松手选中。工具模式返回被选工具；颜色模式选中色块后自动切回工具模式并返回 null。
         /// 返回 null 表示本次未产生工具动作（未命中 / 颜色选择已完成）。
+        /// 未命中时菜单保持显示，用户可再次点击图标完成选择。
         /// </summary>
         public Tool? SelectAt(float x, float y)
         {
             if (!_ringAdded) return null;
-            int idx = _ring.Hit(x, y);
-            if (idx < 0) { HideRing(); return null; }
+            return SelectIndex(_ring.Hit(x, y));
+        }
+
+        /// <summary>工具环点击回调：点中图标/色块直接选中；点空白处关闭菜单。</summary>
+        private void OnRingPick(int idx)
+        {
+            if (idx < 0) { HideRing(); return; }
+            var tool = SelectIndex(idx);
+            if (tool.HasValue) _toolPicked?.Invoke(tool.Value);
+        }
+
+        private Tool? SelectIndex(int idx)
+        {
+            if (idx < 0) return null;   // 松手没命中：保留菜单，等二次点击
 
             // 色块环：选中某色 → 应用为画笔颜色 → 关闭环（HideRing 内部复位 colorMode）
             if (_colorMode)
@@ -204,7 +230,7 @@ namespace AhoChatA
                 return null;
             }
 
-            // 工具环：颜色项 → 原地切换成色块环并保持显示，等下一次拖选取色
+            // 工具环：颜色项 → 原地切换成色块环并保持显示，等下一次点选取色
             if (idx == 3)
             {
                 ShowRing(_anchorX, _anchorY, _dir, true);
@@ -243,6 +269,8 @@ namespace AhoChatA
             private readonly float[] _xs = new float[Count];
             private readonly float[] _ys = new float[Count];
             private readonly IconDrawable[] _toolIcons = new IconDrawable[Count];
+            private readonly Action<int> _onPick;
+            private readonly Action _onDismiss;
             private Drawable _eraserIcon;
             private int _highlight = -1;
             private bool _colorMode;
@@ -253,13 +281,17 @@ namespace AhoChatA
                 return Palette[index];
             }
 
-            internal RingView(Context ctx) : base(ctx)
+            internal RingView(Context ctx, Action<int> onPick, Action onDismiss) : base(ctx)
             {
                 _ctx = ctx;
+                _onPick = onPick;
+                _onDismiss = onDismiss;
                 float d = ctx.Resources.DisplayMetrics.Density;
-                _radius = 22 * d;
-                _iconHalf = 11 * d;
+                // 小圆点紧贴悬浮窗图标，排成一条直线
+                _radius = 14 * d;
+                _iconHalf = 7 * d;
                 _paint = new Paint(PaintFlags.AntiAlias);
+                SetOnTouchListener(new RingTouch(this));
 
                 _toolIcons[0] = new IconDrawable(ctx, IconKind.Chat, Color.White, (int)(_iconHalf * 2));
                 _toolIcons[1] = new IconDrawable(ctx, IconKind.Pen, Color.White, (int)(_iconHalf * 2));
@@ -277,23 +309,39 @@ namespace AhoChatA
                 _colorMode = colorMode;
                 _highlight = -1;
                 float d = _ctx.Resources.DisplayMetrics.Density;
-                float gap = 72 * d;    // 锚点到工具圆中心的距离
-                float step = 54 * d;   // 相邻工具圆间距
+                // 悬浮窗图标半径约 13dp、工具圆半径 14dp：中心距 30dp 时两者边缘几乎相连
+                float gap = 30 * d;
+                float step = 32 * d;   // 相邻圆心间距，圆直径 28dp 再留 4dp 空隙
 
                 int n = colorMode ? Palette.Length : Count;
+                float span = gap + (n - 1) * step + _radius;
+
+                // 靠屏幕边时自动翻到反方向，避免整排图标跑出屏幕
+                int sw = _ctx.Resources.DisplayMetrics.WidthPixels;
+                int sh = _ctx.Resources.DisplayMetrics.HeightPixels;
+                bool flip;
+                switch (dir)
+                {
+                    case Direction.Left:   flip = anchorX - span < 4 * d; break;
+                    case Direction.Right:  flip = anchorX + span > sw - 4 * d; break;
+                    case Direction.Top:    flip = anchorY - span < 4 * d; break;
+                    default:               flip = anchorY + span > sh - 4 * d; break;
+                }
+
+                // 沿拖动方向排成一条直线，与悬浮窗图标并排相连
                 for (int i = 0; i < n; i++)
                 {
-                    float t = (i - (n - 1) / 2f) * step;
+                    float off = gap + i * step;
                     switch (dir)
                     {
                         case Direction.Left:
-                            _xs[i] = anchorX - gap; _ys[i] = anchorY + t; break;
+                            _xs[i] = anchorX + (flip ? off : -off); _ys[i] = anchorY; break;
                         case Direction.Right:
-                            _xs[i] = anchorX + gap; _ys[i] = anchorY + t; break;
+                            _xs[i] = anchorX + (flip ? -off : off); _ys[i] = anchorY; break;
                         case Direction.Top:
-                            _xs[i] = anchorX + t; _ys[i] = anchorY - gap; break;
+                            _xs[i] = anchorX; _ys[i] = anchorY + (flip ? off : -off); break;
                         default:
-                            _xs[i] = anchorX + t; _ys[i] = anchorY + gap; break;
+                            _xs[i] = anchorX; _ys[i] = anchorY + (flip ? -off : off); break;
                     }
                 }
                 Invalidate();
@@ -309,7 +357,8 @@ namespace AhoChatA
             internal int Hit(float x, float y)
             {
                 int n = _colorMode ? Palette.Length : Count;
-                float hitR = _radius * 1.35f;   // 略放大手感
+                // 图标缩小了，命中范围反而放大，保证「点得到」
+                float hitR = _radius * 1.8f;
                 int best = -1;
                 float bestD = hitR * hitR;
                 for (int i = 0; i < n; i++)
@@ -385,6 +434,40 @@ namespace AhoChatA
                 }
                 _paint.Color = new Color(color);
                 c.DrawCircle(cx, cy, r, _paint);
+            }
+
+            /// <summary>
+            /// 工具环显示期间接管触摸：拖选松手没命中时菜单留在原地，
+            /// 用户可直接点击图标/色块完成选择；点空白处关闭菜单。
+            /// </summary>
+            private sealed class RingTouch : Java.Lang.Object, View.IOnTouchListener
+            {
+                private readonly RingView _v;
+                private bool _downInside;
+                internal RingTouch(RingView v) { _v = v; }
+
+                public bool OnTouch(View view, MotionEvent e)
+                {
+                    switch (e.Action)
+                    {
+                        case MotionEventActions.Down:
+                            // 必须是「在环上按下」才算点选，避免拖选手势的 UP
+                            // 误派到新添加的工具环窗口，造成重复选中
+                            _downInside = true;
+                            break;
+                        case MotionEventActions.Up:
+                            if (!_downInside) break;
+                            _downInside = false;
+                            int idx = _v.Hit(e.RawX, e.RawY);
+                            if (idx < 0) _v._onDismiss?.Invoke();
+                            else _v._onPick?.Invoke(idx);
+                            break;
+                        case MotionEventActions.Cancel:
+                            _downInside = false;
+                            break;
+                    }
+                    return true;   // 环显示时吃掉触摸，避免误触到下层界面
+                }
             }
 
             protected override void Dispose(bool disposing)
