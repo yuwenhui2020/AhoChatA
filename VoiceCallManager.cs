@@ -90,10 +90,10 @@ namespace AhoChatA
         private const int MaxJitterMs = 400;  // 最大缓冲 400ms
         private const int MinJitterMs = 50;   // 最小缓冲 50ms
 
-        // 简单的 AES-GCM 媒体加密（避免全 DTLS 开销，适合局域网直连）
+        // 媒体加密：密钥来自 qaul Noise-KK 已认证会话（不再是公开 ID 派生）
         private AesGcm _mediaCipher;
-        private byte[] _mediaKey;      // 16 字节密钥
-        private byte[] _mediaNonce;    // 12 字节 nonce 基础
+        private byte[] _mediaKey;      // 32 字节密钥（AES-256-GCM）
+        private byte[] _mediaNonce;    // 12 字节 nonce 前缀（随机 4 字节 + 序号 8 字节）
         private long _sendSeq = 0;     // 发送序列号（用于 nonce 生成）
         private long _recvSeq = 0;     // 接收序列号（用于重放保护）
         private readonly object _cryptoLock = new object();
@@ -349,11 +349,21 @@ namespace AhoChatA
             if (s.Phase != CallPhase.Active || s.Mode != CallMode.Video) return;
             if (string.IsNullOrEmpty(s.PeerIp)) return;
 
+            // 视频密钥同样取自 qaul 已认证会话；派生不出来就不开视频（绝不发明文画面）。
+            byte[] vout, vin;
+            if (!_bridge.CallMediaKeys(s.PeerId, true, out vout, out vin) || vout == null || vin == null)
+            {
+                Toast(L10n.T("无法建立加密视频：安全会话尚未就绪"));
+                return;
+            }
+            byte[] videoKey = CombineCallKeys(vout, vin);
+
             try
             {
                 if (_vrx == null)
                 {
                     _vrx = new CallVideoReceiver(VideoPort);
+                    _vrx.SetKey(videoKey);
                     // 连续丢帧 / 解码停滞时请对端立刻补一个关键帧（PLI），别干等下一个周期 IDR
                     _vrx.OnNeedKeyFrame += () =>
                     {
@@ -379,6 +389,7 @@ namespace AhoChatA
                 if (_vtx == null && _localPreview != null)
                 {
                     _vtx = new CallVideoSender(_ctx, s.PeerIp, VideoPort);
+                    _vtx.SetKey(videoKey);
                     _vtx.AttachPreview(_localPreview);
                     _vtx.Start();
                 }
@@ -624,7 +635,13 @@ namespace AhoChatA
                 }
 
                 // 初始化媒体加密（需要 PeerId 已确定）
-                InitMediaCrypto();
+                // 没有已认证的 qaul 会话密钥就拒绝通话 —— 不建立无加密/弱加密的媒体通道。
+                if (!InitMediaCrypto())
+                {
+                    Toast(L10n.T("无法建立加密通话：与对方的安全会话尚未就绪，请稍后重试"));
+                    StopAudio();
+                    return;
+                }
 
                 int playBuf = AudioTrack.GetMinBufferSize(16000, ChannelOut.Mono, Android.Media.Encoding.Pcm16bit);
                 _player = new AudioTrack(Android.Media.Stream.VoiceCall, 16000, ChannelOut.Mono,
@@ -741,9 +758,9 @@ namespace AhoChatA
                             // 静音时发静音而非停发：既防 AudioRecord 缓冲溢出造成爆音，又保持链路活跃
                             if (Snapshot.Muted) Array.Clear(buf, 0, n);
                             
-                            // 加密音频包
+                            // 加密音频包（无认证密钥时返回 null，绝不发明文）
                             byte[] packet = EncryptMediaPacket(buf.AsSpan(0, n).ToArray());
-                            if (_udp != null) { try { _udp.Send(packet, packet.Length, ep); } catch { } }
+                            if (packet != null && _udp != null) { try { _udp.Send(packet, packet.Length, ep); } catch { } }
                         }
                     }
                     catch { }
@@ -879,22 +896,64 @@ namespace AhoChatA
         }
     
 
-private void InitMediaCrypto()
+/// <summary>
+/// 把 qaul 会话的出站/入站密钥合成一把双向共用的对称密钥。
+/// 出站密钥两端互为对方入站密钥，所以必须按字节序规范化排序后再派生，
+/// 否则两端各算一把、永远解不开。语音/视频各自带域分隔，互不复用。
+/// </summary>
+private static byte[] CombineCallKeys(byte[] a, byte[] b)
+{
+    byte[] first = a, second = b;
+    for (int i = 0; i < 32; i++)
+    {
+        if (first[i] != second[i]) { if (first[i] > second[i]) { first = b; second = a; } break; }
+    }
+    var ikm = new byte[64];
+    System.Buffer.BlockCopy(first, 0, ikm, 0, 32);
+    System.Buffer.BlockCopy(second, 0, ikm, 32, 32);
+    var prk = Hkdf.Extract(new byte[32], ikm);
+    return Hkdf.Expand(prk, System.Text.Encoding.UTF8.GetBytes("AhoChat/call/combined|v1"), 32);
+}
+
+/// <summary>
+/// 从 qaul 已认证会话派生媒体密钥。任何一步失败都返回 false —— 调用方必须拒绝通话，
+/// 绝不能退回"公开 ID 派生"（那等于把密钥送给中间人）。
+/// </summary>
+private bool InitMediaCrypto()
 {
     lock (_cryptoLock)
     {
-        // 从信令派生会话密钥（简化：用 peerId + 本机 peerId + 固定盐派生）
-        var salt = System.Text.Encoding.UTF8.GetBytes("MchatMediaSalt_v1");
-        var secret = System.Text.Encoding.UTF8.GetBytes(_bridge.SelfPeerId + "|" + Snapshot.PeerId);
-        using (var kdf = new Rfc2898DeriveBytes(secret, salt, 10000, HashAlgorithmName.SHA256))
-        {
-            _mediaKey = kdf.GetBytes(16); // AES-128
-        }
+        _mediaCipher?.Dispose();
+        _mediaCipher = null;
+
+        byte[] outKey, inKey;
+        string peerId;
+        lock (_lock) peerId = _snap.PeerId;
+        bool video;
+        lock (_lock) video = _snap.Mode == CallMode.Video;
+
+        // qaul Noise-KK 的两端出站密钥互为对方入站密钥：本端(out,in) = 对端(in,out)。
+        // AesGcm 只能收发共用一把，所以把两把密钥按"字节序小的在前"规范化排序后再
+        // HKDF 派生 —— 这样本端与对端各自算出的组合密钥逐字节相同。
+        // 排序是这里的关键：若直接 HKDF(out,in)，两端顺序相反会各算各的，永远解不开。
+        if (!_bridge.CallMediaKeys(peerId, video, out outKey, out inKey)) return false;
+        if (outKey == null || inKey == null || outKey.Length < 32 || inKey.Length < 32) return false;
+
+        _mediaKey = CombineCallKeys(outKey, inKey);
         _mediaNonce = new byte[12];
-        Array.Copy(System.Text.Encoding.UTF8.GetBytes("MchatNonce"), _mediaNonce, 12);
+        using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(_mediaNonce, 0, 4);
         _sendSeq = 0;
         _recvSeq = 0;
-        _mediaCipher = new AesGcm(_mediaKey);
+        try
+        {
+            _mediaCipher = new AesGcm(_mediaKey);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Call", "媒体加密初始化失败：" + ex.Message);
+            return false;
+        }
     }
 }
 
@@ -902,7 +961,7 @@ private byte[] EncryptMediaPacket(byte[] plaintext)
 {
     lock (_cryptoLock)
     {
-        if (_mediaCipher == null) return plaintext;
+        if (_mediaCipher == null) return null;   // 无认证密钥时绝不发明文
         
         var nonce = new byte[12];
         Array.Copy(_mediaNonce, nonce, 12);
@@ -927,15 +986,15 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
 {
     lock (_cryptoLock)
     {
-        if (_mediaCipher == null || cipherPacket.Length < 12 + 16) return cipherPacket;
+        if (_mediaCipher == null || cipherPacket.Length < 12 + 16) return null;   // 无认证密钥时绝不退回明文
         
         var nonce = new byte[12];
         Array.Copy(cipherPacket, 0, nonce, 0, 12);
         var seq = BinaryPrimitives.ReadInt64BigEndian(nonce.AsSpan(4));
         
-        // 简单的重放保护：序列号必须递增
+        // 重放保护：序列号必须递增。注意只在认证通过后才推进 _recvSeq ——
+        // 若先推进，攻击者发一个seq很大但tag伪造的包就能让后续所有合法包被当成重放丢弃（DoS）。
         if (seq <= _recvSeq) return null; // 丢弃重放包
-        _recvSeq = seq;
         
         var ciphertextLen = cipherPacket.Length - 12 - 16;
         var ciphertext = new byte[ciphertextLen];
@@ -947,6 +1006,7 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
         try
         {
             _mediaCipher.Decrypt(nonce, ciphertext, tag, plaintext);
+            _recvSeq = seq;   // 认证通过才推进，防伪造高seq的DoS
             return plaintext;
         }
         catch

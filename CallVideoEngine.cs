@@ -27,6 +27,41 @@ namespace AhoChatA
     ///   · 传输：UDP 分片，每片 1150 字节，12 字节头（帧号/分片号/关键帧标记）
     ///   · 恢复：丢任何一片就整帧丢弃，靠下一秒的 IDR 自动恢复（通话场景不需要重传）
     /// </summary>
+    /// <summary>
+    /// 视频分片 AEAD 封装：12 字节随机 nonce + ChaCha20-Poly1305 密文。
+    /// 密钥来自 qaul Noise-KK 已认证会话（不是公开 ID 派生），中间人无密钥无法
+    /// 查看或注入 H.264 画面。AAD 用固定域分隔，防止跨通话重放。
+    /// </summary>
+    internal sealed class VideoSeal
+    {
+        private readonly byte[] _key;
+        private static readonly byte[] Aad = System.Text.Encoding.UTF8.GetBytes("AhoChat/video/v1");
+
+        internal VideoSeal(byte[] key) { _key = key; }
+
+        internal byte[] Seal(byte[] plain)
+        {
+            if (_key == null || plain == null) return null;
+            var nonce = new byte[12];
+            using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(nonce);
+            var ct = ChaCha20Poly1305.Seal(_key, nonce, plain, Aad);
+            var result = new byte[12 + ct.Length];
+            Array.Copy(nonce, 0, result, 0, 12);
+            Array.Copy(ct, 0, result, 12, ct.Length);
+            return result;
+        }
+
+        internal byte[] Open(byte[] wire)
+        {
+            if (_key == null || wire == null || wire.Length < 12 + 16) return null;
+            var nonce = new byte[12];
+            Array.Copy(wire, 0, nonce, 0, 12);
+            var ct = new byte[wire.Length - 12];
+            Array.Copy(wire, 12, ct, 0, ct.Length);
+            return ChaCha20Poly1305.Open(_key, nonce, ct, Aad);
+        }
+    }
+
     public static class CallVideoProtocol
     {
         public const int MaxPayload = 1150;
@@ -82,6 +117,10 @@ namespace AhoChatA
         private SurfaceTexture _previewTex;
         private UdpClient _udp;
         private IPEndPoint _ep;
+        private volatile VideoSeal _seal;   // 由 VoiceCallManager 注入已认证会话密钥
+
+        /// <summary>注入视频加密密钥；未注入前不会发出任何视频包。</summary>
+        public void SetKey(byte[] key) { _seal = key == null ? null : new VideoSeal(key); }
 
         private Thread _drain;
         private volatile bool _alive;
@@ -400,7 +439,11 @@ namespace AhoChatA
                     int off = i * CallVideoProtocol.MaxPayload;
                     int len = Math.Min(CallVideoProtocol.MaxPayload, payload.Length - off);
                     var pkt = CallVideoProtocol.Pack(frameId, i, total, key, payload, off, len);
-                    udp.Send(pkt, pkt.Length, _ep);
+                    var seal = _seal;
+                    if (seal == null) continue;   // 无认证密钥绝不发明文视频帧
+                    var wire = seal.Seal(pkt);
+                    if (wire == null) continue;
+                    udp.Send(wire, wire.Length, _ep);
                 }
             }
             catch { }
@@ -565,6 +608,10 @@ namespace AhoChatA
         private UdpClient _udp;
         private Thread _recv, _decode;
         private volatile bool _alive;
+        private volatile VideoSeal _seal;   // 由 VoiceCallManager 注入已认证会话密钥
+
+        /// <summary>注入视频解密密钥；未注入前收到的包一律丢弃。</summary>
+        public void SetKey(byte[] key) { _seal = key == null ? null : new VideoSeal(key); }
 
         private MediaCodec _dec;
         private Surface _surface;
@@ -676,8 +723,14 @@ namespace AhoChatA
                 catch { break; }
                 if (data == null) continue;
 
+                // 先解密（无认证密钥或认证失败一律丢弃，绝不喂给解码器）
+                var seal = _seal;
+                if (seal == null) continue;
+                var plain = seal.Open(data);
+                if (plain == null) continue;
+
                 uint fid; int idx, total; bool key; int off, len;
-                if (!CallVideoProtocol.Unpack(data, data.Length, out fid, out idx, out total, out key, out off, out len)) continue;
+                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len)) continue;
 
                 lock (_lock)
                 {

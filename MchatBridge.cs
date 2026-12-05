@@ -641,12 +641,52 @@ namespace AhoChatA
         /// <summary>在 UI 线程安全地执行 JS（供语音通话管理器推送状态）。</summary>
         internal void RunJsSafe(string script) => RunJs(script);
 
-        /// <summary>把一条通话信令字典广播到局域网（复用既有 TCP 广播通道）。</summary>
+        /// <summary>
+        /// 把 12 位 Mchat ID 解析成完整的 qaul PeerId(base58)。
+        /// 依据 hello 阶段学到的 peers[id].QaulKeyShort 与 qaul 用户表的公钥指纹比对。
+        /// 解析不出来返回 null —— 通话信令无法走认证通道时宁可失败，不降级明文。
+        /// </summary>
+        private string QaulPeerOfMchatId(string mchatId)
+        {
+            if (string.IsNullOrEmpty(mchatId)) return null;
+            try
+            {
+                Peer p;
+                if (!peers.TryGetValue(mchatId, out p) || string.IsNullOrEmpty(p.QaulKeyShort)) return null;
+                if (qnode == null || qnode.Messaging == null) return null;
+                foreach (var u in qnode.Messaging.UserList())
+                {
+                    if (string.IsNullOrEmpty(u.Id)) continue;
+                    var short16 = QaulKeyShortOf(u.Id);
+                    if (string.Equals(short16, p.QaulKeyShort, StringComparison.OrdinalIgnoreCase))
+                        return u.Id;
+                }
+            }
+            catch (Exception ex) { Android.Util.Log.Warn("Mchat", "解析 qaul PeerId 失败: " + ex.Message); }
+            return null;
+        }
+
+        /// <summary>
+        /// 发送一条通话信令：走 qaul 的 Noise-KK 认证加密通道（专用 group_id），
+        /// 不再明文广播——明文信令可被伪造来电、篡改 mode、把媒体 IP 指向攻击者。
+        /// qaul 会话未建立时 SendToPeerInGroup 内部会排队，握手完成后自动补发。
+        /// 对方不在线/无 qaul 身份时回退到旧广播通道并明确告警（兼容但不安全）。
+        /// </summary>
         internal void SendCallSignalRaw(Dictionary<string, object> sig)
         {
             try
             {
                 var payload = JsonConvert.SerializeObject(sig);
+                var to = Msg.Str(sig, "to");
+                var qaulPeer = QaulPeerOfMchatId(to);
+                if (qnode != null && qnode.Messaging != null && !string.IsNullOrEmpty(qaulPeer))
+                {
+                    var idx = qnode.Messaging.NextIndex("callsignal:" + qaulPeer);
+                    bool ok = qnode.Messaging.SendToPeerInGroup(qaulPeer, CallSecurity.SignalGroupId, payload, idx);
+                    if (ok) return;
+                }
+                // 没有认证通道：仍用原广播保证老设备能通话，但明确告警这是不安全回退。
+                Android.Util.Log.Warn("Mchat", "通话信令无 qaul 认证通道，回退明文广播（可被中间人伪造）→ " + to);
                 Task.Run(() => BroadcastFrame(payload, null));
             }
             catch (Exception ex)
@@ -661,6 +701,21 @@ namespace AhoChatA
             if (peers.TryGetValue(peerId, out var p))
                 return p.Address;
             return null;
+        }
+
+        /// <summary>
+        /// 为通话派生已认证的媒体密钥（语音/视频各一把）。
+        /// 走 qaul Noise-KK 会话，失败返回 false —— VoiceCallManager 必须据此拒绝通话，
+        /// 不得再退回"公开 ID 派生"那套任何人都能算出的弱密钥。
+        /// </summary>
+        internal bool CallMediaKeys(string mchatId, bool video, out byte[] outKey, out byte[] inKey)
+        {
+            outKey = null; inKey = null;
+            var qaulPeer = QaulPeerOfMchatId(mchatId);
+            if (string.IsNullOrEmpty(qaulPeer) || qnode == null || qnode.Crypto == null) return false;
+            return video
+                ? CallSecurity.VideoKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey)
+                : CallSecurity.AudioKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey);
         }
 
         /// <summary>
@@ -5167,6 +5222,12 @@ namespace AhoChatA
             {
                 try
                 {
+                    // 通话信令专用组：经 qaul 认证加密送达，转给通话模块，不落聊天记录。
+                    if (string.Equals(gidHex, CallSecurity.SignalGroupHex, StringComparison.OrdinalIgnoreCase))
+                    {
+                        HandleQaulCallSignal(text, sender, fromAddressOf(sender));
+                        return;
+                    }
                     var conv = Convs.QaulGroupPrefix + gidHex;
                     // qaul 中继进来的频道/房间消息：group_id 命中已知频道时，落回该频道会话，
                     // 用频道密钥解（而不是伪造成 qaul 群、拿错密钥解 → 永远 [无法解密]）。
@@ -7626,6 +7687,63 @@ namespace AhoChatA
             var sigMode = Msg.Str(msg, "mode");
             if (voiceCall.HandleSignal(sigType, sigFrom, sigFromName, sigTo, fromAddress, sigMode))
                 Emit("callsignal", msg);
+        }
+
+        /// <summary>qaul 用户 id(base58) 的局域网地址：优先取已登记的邻居。</summary>
+        private string fromAddressOf(string peerB58)
+        {
+            if (string.IsNullOrEmpty(peerB58)) return null;
+            try
+            {
+                if (qnode != null)
+                    foreach (var n in qnode.Neighbours())
+                    {
+                        string id = null;
+                        object v;
+                        if (n.TryGetValue("peer", out v)) id = v?.ToString();
+                        object addr;
+                        if (string.Equals(id, peerB58, StringComparison.OrdinalIgnoreCase)
+                            && n.TryGetValue("addr", out addr)) return addr?.ToString();
+                    }
+                // 退一步：按 QaulKeyShort 找 peers 表里的局域网 IP
+                var short16 = QaulKeyShortOf(peerB58);
+                if (!string.IsNullOrEmpty(short16))
+                    foreach (var kv in peers)
+                        if (string.Equals(kv.Value.QaulKeyShort, short16, StringComparison.OrdinalIgnoreCase))
+                            return kv.Value.Address;
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>收到经 qaul 认证加密的通话信令：解 JSON 后交给通话模块。</summary>
+        private void HandleQaulCallSignal(string json, string senderB58, string fromAddress)
+        {
+            try
+            {
+                var msg = JsonConvert.DeserializeObject<Dictionary<string, object>>(json);
+                if (msg == null) return;
+
+                // 身份绑定：以 qaul 认证过的 sender 为准，不信 JSON 里可伪造的 from。
+                // 用 sender 的公钥短指纹反查 peers 表里的 mchatId，覆盖掉对方自称的 from。
+                if (!string.IsNullOrEmpty(senderB58))
+                {
+                    var short16 = QaulKeyShortOf(senderB58);
+                    if (!string.IsNullOrEmpty(short16))
+                    {
+                        foreach (var kv in peers)
+                        {
+                            if (string.Equals(kv.Value.QaulKeyShort, short16, StringComparison.OrdinalIgnoreCase))
+                            {
+                                msg["from"] = kv.Key;
+                                break;
+                            }
+                        }
+                    }
+                }
+                HandleCallSignal(msg, fromAddress);
+            }
+            catch (Exception ex) { Android.Util.Log.Warn("Mchat", "解析 qaul 通话信令失败: " + ex.Message); }
         }
 
         #endregion

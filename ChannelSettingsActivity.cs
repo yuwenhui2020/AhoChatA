@@ -341,6 +341,24 @@ namespace AhoChatA
                     tv.SetMinimumHeight(SDp(IosStyle.ControlHeight));
                     tv.Gravity = GravityFlags.CenterVertical;
                     tv.Click += (s2, e2) => CopyToClipboard(a);
+                    var addr = a;
+                    // 证书锁定：http(s) 中继首次连接会记住证书指纹，之后换证书会被拒绝。
+                    // 合法换证时用户可在这里查看指纹并重置锁定。
+                    string hh; int pp; string uu;
+                    MchatBridge.ParseRelayAddress(addr, out hh, out pp, out uu);
+                    if (!string.IsNullOrEmpty(uu) &&
+                        (uu.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var certBtn = new TextView(this) { Text = L10n.T("证书") };
+                        certBtn.TextSize = IosStyle.CaptionSize;
+                        certBtn.SetTextColor(AccentColor);
+                        certBtn.SetMinimumWidth(SDp(IosStyle.ControlHeight));
+                        certBtn.SetMinimumHeight(SDp(IosStyle.ControlHeight));
+                        certBtn.Gravity = GravityFlags.Center;
+                        certBtn.SetPadding(SDp(10), SDp(4), SDp(10), SDp(4));
+                        certBtn.Click += (s2, e2) => ShowCertPinDialog(hh, pp, refreshRelays);
+                        row.AddView(certBtn);
+                    }
                     var del = new TextView(this) { Text = L10n.T("移除") };
                     del.TextSize = IosStyle.CaptionSize;
                     del.SetTextColor(new Color(IosStyle.Danger));
@@ -348,11 +366,8 @@ namespace AhoChatA
                     del.SetMinimumHeight(SDp(IosStyle.ControlHeight));
                     del.Gravity = GravityFlags.Center;
                     del.SetPadding(SDp(10), SDp(4), SDp(10), SDp(4));
-                    var addr = a;
                     del.Click += (s2, e2) =>
                     {
-                        string hh; int pp; string uu;
-                        MchatBridge.ParseRelayAddress(addr, out hh, out pp, out uu);
                         try { _bridge.RemoveStaticRelay(addr, pp); } catch { }
                         refreshRelays();
                     };
@@ -757,6 +772,51 @@ namespace AhoChatA
                 var lineLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, 1);
                 lineLp.LeftMargin = SDp(IosStyle.CardInset);
                 _peerBox.AddView(line, lineLp);
+            }
+        }
+
+        /* ===================== 中转证书锁定 ===================== */
+
+        /// <summary>
+        /// 展示某台 HTTPS 中继当前锁定的证书指纹，并提供"重置锁定"（合法换证后用）。
+        /// TOFU：首次连接记住指纹，之后换证书会拒绝——这正是防中间人换证的关键，
+        /// 但中继合法换证时必须能由用户显式重置，否则会永久连不上。
+        /// </summary>
+        private void ShowCertPinDialog(string host, int port, Action onChanged)
+        {
+            try
+            {
+                var fp = RelayCertPin.Pinned(host, port);
+                var msg = string.IsNullOrEmpty(fp)
+                    ? L10n.T("尚未连接此中继，暂无证书指纹。首次连接成功后会自动记录。")
+                    : L10n.T("当前锁定的证书指纹（SHA-256）：\n") + fp +
+                      L10n.T("\n\n若指纹变化会被拒绝，以防中间人。确认是中继合法换证后才可重置。");
+
+                var dlg = new AlertDialog.Builder(this)
+                    .SetTitle(L10n.T("中继证书") + " " + host + ":" + port)
+                    .SetMessage(msg);
+
+                if (!string.IsNullOrEmpty(fp))
+                {
+                    dlg.SetNeutralButton(L10n.T("复制指纹"), (s, e) => CopyToClipboard(fp));
+                    dlg.SetNegativeButton(L10n.T("取消"), (s, e) => { });
+                    dlg.SetPositiveButton(L10n.T("重置锁定"), (s, e) =>
+                    {
+                        RelayCertPin.Reset(host, port);
+                        Toast.MakeText(this, L10n.T("已重置，重连后将重新信任当前证书"), ToastLength.Long).Show();
+                        if (onChanged != null) onChanged();
+                    });
+                }
+                else
+                {
+                    dlg.SetPositiveButton(L10n.T("知道了"), (s, e) => { });
+                }
+                dlg.Show();
+            }
+            catch (Exception ex)
+            {
+                try { Toast.MakeText(this, L10n.T("读取证书信息失败：") + ex.Message, ToastLength.Long).Show(); }
+                catch { }
             }
         }
 

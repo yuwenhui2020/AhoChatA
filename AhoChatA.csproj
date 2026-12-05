@@ -174,6 +174,8 @@
     <Compile Include="MchatBridge.cs" />
     <!-- 中转站 HTTP/HTTPS 传输（WebSocket 优先，长轮询兜底） -->
     <Compile Include="RelayHttpTransport.cs" />
+    <Compile Include="RelayCertPin.cs" />
+    <Compile Include="CallSecurity.cs" />
     <Compile Include="NotificationBridge.cs" />
     <!-- 消息通知（带通知栏快捷回复）+ 开机自启 -->
     <Compile Include="ChatNotifier.cs" />

@@ -200,9 +200,13 @@ namespace AhoChatA
         private static HttpClient CreateHttp()
         {
             var handler = new HttpClientHandler();
-            // 自建中转站的证书可能是自签名的；只用于这个专用客户端，不影响其它模块。
-            try { handler.ServerCertificateCustomValidationCallback = delegate { return true; }; }
-            catch { }
+            // 证书锁定（TOFU）：首次记住中继证书指纹，之后强制校验；
+            // 指纹变化一律拒绝并告警，不再无条件信任任意证书（防中间人）。
+            try { handler.ServerCertificateCustomValidationCallback = RelayCertPin.Validate; }
+            catch (Exception ex)
+            {
+                Log.Warn("RelayPin", "无法挂载证书校验回调：" + ex.Message);
+            }
             var c = new HttpClient(handler);
             c.Timeout = TimeSpan.FromSeconds(30);
             return c;
