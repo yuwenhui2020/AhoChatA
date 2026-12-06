@@ -2629,6 +2629,15 @@ namespace AhoChatA
             catch (Exception ex) { Android.Util.Log.Warn("Mchat", "joinListen 失败: " + ex.Message); return false; }
         }
 
+        /// <summary>网页端「一起听」：带发起端当前曲目标识，避免只靠 ltIndex 落到第一首。</summary>
+        [Java.Interop.Export("joinListenWithKey")]
+        [JavascriptInterface]
+        public bool JoinListenWithKey(string playlistJson, int index, string songKey)
+        {
+            try { return ListenTogether.Join(playlistJson, index, "", "", songKey); }
+            catch (Exception ex) { Android.Util.Log.Warn("Mchat", "joinListenWithKey 失败: " + ex.Message); return false; }
+        }
+
         /// <summary>「一起听」：只共享歌单，各播各的（与「同步听」区分）。</summary>
         [Java.Interop.Export("startSharedPlaylist")]
         [JavascriptInterface]
@@ -2636,6 +2645,15 @@ namespace AhoChatA
         {
             try { return SyncListen.StartPlaylist(playlistJson, index, cardId, host); }
             catch (Exception ex) { Android.Util.Log.Warn("Mchat", "startSharedPlaylist 失败: " + ex.Message); return false; }
+        }
+
+        /// <summary>网页端「一起听」：按 songKey 从发起端正在播放的那一首起播。</summary>
+        [Java.Interop.Export("startSharedPlaylistWithKey")]
+        [JavascriptInterface]
+        public bool StartSharedPlaylistWithKey(string playlistJson, int index, string cardId, string host, string songKey)
+        {
+            try { return SyncListen.StartPlaylist(playlistJson, index, cardId, host, songKey); }
+            catch (Exception ex) { Android.Util.Log.Warn("Mchat", "startSharedPlaylistWithKey 失败: " + ex.Message); return false; }
         }
 
         /// <summary>「同步听」：装歌单 + 立刻对齐发起端的曲目/进度/播放态，之后由 patch 持续跟随。</summary>
@@ -2652,6 +2670,23 @@ namespace AhoChatA
                 return SyncListen.StartSync(playlistJson, index, cardId, host, st);
             }
             catch (Exception ex) { Android.Util.Log.Warn("Mchat", "startSyncListen 失败: " + ex.Message); return false; }
+        }
+
+        /// <summary>网页端「同步听」：按 songKey 定位曲目后再由 patch 持续跟随进度。</summary>
+        [Java.Interop.Export("startSyncListenWithKey")]
+        [JavascriptInterface]
+        public bool StartSyncListenWithKey(string playlistJson, int index, string cardId, string stateJson, string songKey)
+        {
+            try
+            {
+                Dictionary<string, object> st = null;
+                if (!string.IsNullOrWhiteSpace(stateJson))
+                    st = JsonConvert.DeserializeObject<Dictionary<string, object>>(stateJson);
+                if (string.IsNullOrEmpty(songKey) && st != null) songKey = Msg.Str(st, "songKey", "");
+                string host = st != null ? Msg.Str(st, "from", "") : "";
+                return SyncListen.StartSync(playlistJson, index, cardId, host, st, songKey);
+            }
+            catch (Exception ex) { Android.Util.Log.Warn("Mchat", "startSyncListenWithKey 失败: " + ex.Message); return false; }
         }
 
         [Java.Interop.Export("exitSyncListen")]

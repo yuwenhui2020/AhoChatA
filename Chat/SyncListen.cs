@@ -309,13 +309,13 @@ namespace AhoChatA
             return string.IsNullOrEmpty(a) ? (b ?? "") : a;
         }
 
-        /// <summary>「一起听」：只装歌单，不接管进度。</summary>
-        public static bool StartPlaylist(string playlist, int index, string cardId, string host)
+        /// <summary>「一起听」：只装歌单，不接管进度。songKey 决定从哪一首起播。</summary>
+        public static bool StartPlaylist(string playlist, int index, string cardId, string host, string songKey = "")
         {
             string lt = FirstNonEmpty(_ltHost, _lastLtHost);
             string ph = FirstNonEmpty(_peerHost, _lastPeerHost);
             ExitInternal(); // 确保完全清理同步听状态
-            if (!ListenTogether.Join(playlist, index, lt, ph)) return false;
+            if (!ListenTogether.Join(playlist, index, lt, ph, songKey)) return false;
             _mode = Mode.Playlist;
             _cardId = cardId ?? "";
             _host = host ?? "";
@@ -330,11 +330,13 @@ namespace AhoChatA
 
         /// <summary>「同步听」：装歌单 + 立刻对齐发起端当前曲目/进度/播放态。</summary>
         public static bool StartSync(string playlist, int index, string cardId, string host,
-                                     IDictionary<string, object> state)
+                                     IDictionary<string, object> state, string songKey = "")
         {
             ExitInternal();
             try
             {
+                if (string.IsNullOrEmpty(songKey) && state != null)
+                    songKey = Msg.Str(state, "songKey", "");
                 _ltHost = state != null ? Msg.Str(state, "ltHost", "") : "";
                 _peerHost = state != null ? Msg.Str(state, "peerHost", "") : "";
                 _ltHost = FirstNonEmpty(_ltHost, _lastLtHost);
@@ -346,7 +348,7 @@ namespace AhoChatA
                 MusicPlayer.PrepareFailed -= OnPrepareFailed;
                 MusicPlayer.PrepareFailed += OnPrepareFailed;
 
-                if (!ListenTogether.Join(playlist, index, _ltHost, _peerHost))
+                if (!ListenTogether.Join(playlist, index, _ltHost, _peerHost, songKey))
                 {
                     MusicPlayer.ResetSyncState();
                     return false;
@@ -525,7 +527,7 @@ namespace AhoChatA
             if (!string.IsNullOrEmpty(pl) && pl != _playlist)
             {
                 int pi = (int)Math.Max(0, Msg.Num(msg, "ltIndex", 0));
-                if (ListenTogether.Join(pl, pi, _ltHost, _peerHost))
+                if (ListenTogether.Join(pl, pi, _ltHost, _peerHost, Msg.Str(msg, "songKey", "")))
                 {
                     _playlist = pl;
                     rejoined = true;

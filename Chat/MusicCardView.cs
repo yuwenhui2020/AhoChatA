@@ -158,7 +158,8 @@ namespace AhoChatA
             {
                 try
                 {
-                    bool ok = SyncListen.StartPlaylist(_playlist, _ltIndex, _cardId, _peerId);
+                    bool ok = SyncListen.StartPlaylist(_playlist, _ltIndex, _cardId, _peerId,
+                        Msg.Str(_lastMsg, "songKey", _songKey));
                     L10n.Toast(Context, ok ? L10n.T("已播放共享歌单（可自由切歌）") : L10n.T("列表不可用"),
                         ToastLength.Short).Show();
                     RefreshShareButtons();
@@ -176,7 +177,8 @@ namespace AhoChatA
                     }
                     else
                     {
-                        bool ok = SyncListen.StartSync(_playlist, _ltIndex, _cardId, _peerId, _lastMsg);
+                        bool ok = SyncListen.StartSync(_playlist, _ltIndex, _cardId, _peerId, _lastMsg,
+                            Msg.Str(_lastMsg, "songKey", _songKey));
                         L10n.Toast(Context, ok ? L10n.T("已加入一起听，正在对齐进度…") : L10n.T("列表不可用"),
                             ToastLength.Short).Show();
                     }

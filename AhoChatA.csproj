@@ -264,6 +264,7 @@
     <Compile Include="Chat\MediaCompress.cs" />
     <Compile Include="Chat\MusicCardView.cs" />
     <Compile Include="Chat\ListenTogether.cs" />
+    <Compile Include="Chat\SharedPlaylistIndex.cs" />
     <Compile Include="Chat\SyncClock.cs" />
     <Compile Include="Chat\SyncListen.cs" />
     <Compile Include="Chat\VideoShare.cs" />

@@ -701,17 +701,27 @@ window.Chat = (function () {
                 jb.setAttribute('data-share', 'playlist');
                 jb.onclick = function (ev) {
                     ev.stopPropagation();
+                    // ltIndex 可能没随 patch 到达；用发起端当前曲目的 songKey 定位才不会落到第一首
                     var idx = Number(msg.ltIndex) || 0;
+                    var key = msg.songKey || '';
+                    var arr = [];
+                    try { arr = JSON.parse(card._playlist); } catch (e) {}
+                    if (key) {
+                        for (var k = 0; k < arr.length; k++) {
+                            if (arr[k] && arr[k].k === key) { idx = k; break; }
+                        }
+                    }
+                    if (arr.length && idx >= arr.length) idx = 0;
                     var ok = false;
-                    try { ok = window.Bridge.startSharedPlaylist(card._playlist, idx, card._cardId, msg.from || ''); } catch (e) {}
-                    if (!ok) { try { ok = window.Bridge.joinListen(card._playlist, idx); } catch (e) {} }
+                    try {
+                        ok = window.Bridge.startSharedPlaylist(
+                            card._playlist, idx, card._cardId, msg.from || '', key);
+                    } catch (e) {}
+                    if (!ok) { try { ok = window.Bridge.joinListen(card._playlist, idx, key); } catch (e) {} }
                     if (!ok) {
-                        // 调试环境无原生桥：退化为在网页里播放该列表的第一首
-                        try {
-                            var arr = JSON.parse(card._playlist);
-                            var first = arr[idx] || arr[0];
-                            if (first && first.u && window.Media) window.Media.playMusic(first.u, first.t || '');
-                        } catch (e) {}
+                        // 调试环境无原生桥：退化为在网页里播放同一首
+                        var first = arr[idx] || arr[0];
+                        if (first && first.u && window.Media) window.Media.playMusic(first.u, first.t || '');
                     }
                     tip(ok ? '已播放共享歌单（可自由切歌）' : '已在网页端播放共享列表');
                 };
@@ -736,7 +746,7 @@ window.Chat = (function () {
                     var ok = false;
                     try {
                         ok = window.Bridge.startSyncListen(
-                            card._playlist, Number(msg.ltIndex) || 0, card._cardId, msg);
+                            card._playlist, Number(msg.ltIndex) || 0, card._cardId, msg, msg.songKey || '');
                     } catch (e) {}
                     tip(ok ? '已加入一起听，正在对齐播放进度…' : '一起听不可用');
                 };
@@ -2090,7 +2100,11 @@ window.Chat = (function () {
                 // patch 帧不带列表：沿用上一帧的共享列表，别让「一起听」按钮闪没
                 if (m.kind === 'musiccard' && !m.playlist && olds[i]._playlist) {
                     m.playlist = olds[i]._playlist;
-                    if (m.ltIndex === undefined) m.ltIndex = olds[i]._ltIndex || 0;
+                }
+                // 索引回填跟列表是否重发无关：patch 丢了 ltIndex 时也必须保留上一次的位置，
+                // 否则点「播放」会永远从第 0 首开始（真正起播还会按 songKey 再校正一次）。
+                if (m.kind === 'musiccard' && m.ltIndex === undefined && olds[i]._ltIndex !== undefined) {
+                    m.ltIndex = olds[i]._ltIndex || 0;
                 }
                 // 换曲后不沿用上一首的歌词：lrcKey 变了就丢掉旧 lrc
                 if (m.kind === 'musiccard' && !m.lrc && olds[i]._lrcKey

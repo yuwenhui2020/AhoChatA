@@ -419,34 +419,49 @@ window.Bridge = (function () {
         /* ============ 一起听 / 视频分享卡片 ============ */
 
         /** 把对端音乐卡片里的共享播放列表装进本机播放器并起播。 */
-        joinListen: function (playlist, index) {
+        joinListen: function (playlist, index, songKey) {
             if (!hasLan || !playlist) return false;
+            var json = typeof playlist === 'string' ? playlist : JSON.stringify(playlist);
+            var idx = Number(index) || 0;
+            var key = songKey || '';
             try {
-                return AndroidMchat.joinListen(
-                    typeof playlist === 'string' ? playlist : JSON.stringify(playlist),
-                    Number(index) || 0) === true;
-            } catch (e) { return false; }
+                if (AndroidMchat.joinListenWithKey)
+                    return AndroidMchat.joinListenWithKey(json, idx, key) === true;
+            } catch (e) {}
+            try { return AndroidMchat.joinListen(json, idx) === true; } catch (e) { return false; }
         },
 
         /** 一起听：只共享同一个歌单，本机各播各的。 */
-        startSharedPlaylist: function (playlist, index, cardId, host) {
+        startSharedPlaylist: function (playlist, index, cardId, host, songKey) {
             if (!hasLan || !playlist) return false;
+            var json = typeof playlist === 'string' ? playlist : JSON.stringify(playlist);
+            var idx = Number(index) || 0;
+            var key = songKey || '';
             try {
-                return AndroidMchat.startSharedPlaylist(
-                    typeof playlist === 'string' ? playlist : JSON.stringify(playlist),
-                    Number(index) || 0, cardId || '', host || '') === true;
+                if (AndroidMchat.startSharedPlaylistWithKey)
+                    return AndroidMchat.startSharedPlaylistWithKey(json, idx, cardId || '', host || '', key) === true;
+            } catch (e) {}
+            try {
+                return AndroidMchat.startSharedPlaylist(json, idx, cardId || '', host || '') === true;
             } catch (e) { return false; }
         },
 
         /** 同步听：同一时刻同一首歌，跟随发起端切歌/进度/播放态。 */
-        startSyncListen: function (playlist, index, cardId, state) {
+        startSyncListen: function (playlist, index, cardId, state, songKey) {
             if (!hasLan || !playlist) return false;
+            var json = typeof playlist === 'string' ? playlist : JSON.stringify(playlist);
+            var st = typeof state === 'string' ? state : JSON.stringify(state || {});
+            var idx = Number(index) || 0;
+            var key = songKey || '';
             try {
-                var st = typeof state === 'string' ? state : JSON.stringify(state || {});
-                return AndroidMchat.startSyncListen(
-                    typeof playlist === 'string' ? playlist : JSON.stringify(playlist),
-                    Number(index) || 0, cardId || '', st) === true;
-            } catch (e) { return false; }
+                if (!key && state && typeof state === 'object') key = state.songKey || '';
+            } catch (e) {}
+            try {
+                if (AndroidMchat.startSyncListenWithKey)
+                    return AndroidMchat.startSyncListenWithKey(json, idx, cardId || '', st, key) === true;
+            } catch (e) {}
+            try { return AndroidMchat.startSyncListen(json, idx, cardId || '', st) === true; }
+            catch (e) { return false; }
         },
 
         exitSyncListen: function () {

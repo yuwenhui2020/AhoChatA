@@ -915,9 +915,10 @@
             if (old) {
                 if (old._timer) { clearInterval(old._timer); old._timer = null; }
                 // patch 不带大字段时沿用旧卡片，避免封面/共享列表被抹掉
-                if (!body.playlist && old._playlist) {
-                    body.playlist = old._playlist;
-                    if (body.ltIndex === undefined) body.ltIndex = old._ltIndex || 0;
+                if (!body.playlist && old._playlist) body.playlist = old._playlist;
+                // 索引回填与列表重发无关：否则 patch 携带新列表却丢了索引时会从第 0 首起播
+                if (body.ltIndex === undefined && old._ltIndex !== undefined) {
+                    body.ltIndex = old._ltIndex || 0;
                 }
                 if (!body.cover && old._coverB64) body.cover = old._coverB64;
                 // 歌词只在「归属同一首歌」时沿用，否则切歌后会显示上一首的词
@@ -1496,7 +1497,16 @@
                     try { if (Player.syncExit) Player.syncExit(); } catch (e) {}
                     var arr = parseList();
                     if (!arr.length) { toast('共享列表不可用'); return; }
-                    if (Player.playSharedList) Player.playSharedList(arr, card._ltIndex);
+                    // ltIndex 可能没随 patch 到达；优先按发起端当前曲目的 songKey 起播
+                    var idx = Number(card._ltIndex) || 0;
+                    var key = msg.songKey || '';
+                    if (key) {
+                        for (var i = 0; i < arr.length; i++) {
+                            if (arr[i] && arr[i].k === key) { idx = i; break; }
+                        }
+                    }
+                    if (idx >= arr.length) idx = 0;
+                    if (Player.playSharedList) Player.playSharedList(arr, idx);
                     toast('已播放共享歌单（可自由切歌）');
                 };
 

@@ -228,7 +228,10 @@ namespace AhoChatA
                 var q = MusicPlayer.Queue;
                 if (q == null || q.Count == 0) return "[]";
                 var cur = MusicPlayer.Current;
-                var curPath = cur?.Path ?? "";
+                var curPath = cur == null ? "" : (cur.Path ?? "");
+                // 优先按稳定标识定位当前曲目：同一首歌在队列里可能出现重复路径、
+                // 在线曲目路径也会随缓存变化，单靠 Path 会把索引算成 0。
+                var curKey = cur == null ? "" : (cur.SharedKey ?? "");
                 var list = new List<object>();
                 for (int i = 0; i < q.Count && list.Count < MaxItems; i++)
                 {
@@ -237,7 +240,10 @@ namespace AhoChatA
                     string playUrl = s.IsOnline ? OnlineStreamUrl(s)
                         : Abs("/api/media/stream?path=" + System.Uri.EscapeDataString(s.Path ?? ""));
                     if (string.IsNullOrEmpty(playUrl)) continue;
-                    bool isCur = string.Equals(s.Path, curPath, StringComparison.OrdinalIgnoreCase);
+                    bool isCur = !string.IsNullOrEmpty(curKey)
+                        ? (string.Equals(s.SharedKey, curKey, StringComparison.Ordinal)
+                           || string.Equals(SongKeyOf(s), curKey, StringComparison.Ordinal))
+                        : string.Equals(s.Path, curPath, StringComparison.OrdinalIgnoreCase);
                     if (isCur) index = list.Count;
                     list.Add(new
                     {
@@ -451,22 +457,33 @@ namespace AhoChatA
 
         public static bool Join(string playlistJson, int index)
         {
-            return Join(playlistJson, index, "", "");
+            return Join(playlistJson, index, "", "", "");
         }
 
-        /// <summary>对端点击「一起听 / 同步听」：把列表加载进本机播放器并连续播放。</summary>
         public static bool Join(string playlistJson, int index, string ltHost, string peerHost)
+        {
+            return Join(playlistJson, index, ltHost, peerHost, "");
+        }
+
+        /// <summary>
+        /// 对端点击「一起听 / 同步听」：把列表加载进本机播放器并连续播放。
+        /// songKey 是发起端当前曲目；命中时从它起播，ltIndex 只作兜底。
+        /// </summary>
+        public static bool Join(string playlistJson, int index, string ltHost, string peerHost, string songKey)
         {
             try
             {
                 if (string.IsNullOrWhiteSpace(playlistJson)) return false;
                 var arr = JsonConvert.DeserializeObject<List<Dictionary<string, object>>>(playlistJson);
                 if (arr == null || arr.Count == 0) return false;
+                int wanted = SharedPlaylistIndex.Resolve(playlistJson, index, songKey);
                 string authority = ReachableHost(ltHost, peerHost);
                 var songs = new List<Song>();
                 var needLrc = new List<Tuple<Song, string>>();
-                foreach (var d in arr)
+                int at = -1;
+                for (int i = 0; i < arr.Count; i++)
                 {
+                    var d = arr[i];
                     string url = d.ContainsKey("u") ? Convert.ToString(d["u"]) : "";
                     if (string.IsNullOrWhiteSpace(url)) continue;
                     url = RewriteUrl(url, authority);
@@ -507,10 +524,13 @@ namespace AhoChatA
                         if (!string.IsNullOrWhiteSpace(lu))
                             needLrc.Add(Tuple.Create(song, lu));
                     }
+                    // arr 里可能有无播放地址的趋势项被跳过，这里把 JSON 位置映射到实际队列位置
+                    if (i == wanted && at < 0) at = songs.Count;
                     songs.Add(song);
                 }
                 if (songs.Count == 0) return false;
-                int at = Math.Max(0, Math.Min(index, songs.Count - 1));
+                if (at < 0 || at >= songs.Count)
+                    at = Math.Max(0, Math.Min(wanted, songs.Count - 1));
                 MusicPlayer.PlaySharedList(songs, at);
                 if (needLrc.Count > 0) Task.Run(() => FetchLyrics(needLrc));
                 return true;
