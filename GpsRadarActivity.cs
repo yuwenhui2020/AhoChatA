@@ -104,6 +104,7 @@ namespace AhoChatA
             public string Name, From;
             public double Lat, Lon, Alt;
             public int Battery;
+            public bool Charging;
             public float Accuracy;
             public float Dist;      // 直线距离（米，WGS84 椭球）
             public float Bearing;   // 相对本机的绝对方位角（0=北）
@@ -249,6 +250,7 @@ namespace AhoChatA
                             Lat = lat, Lon = lon,
                             Alt = Num(p["alt"]),
                             Battery = (int)Num(p["battery"]),
+                            Charging = bool.TryParse(p["charging"]?.ToString(), out var charging) && charging,
                             Accuracy = (float)Num(p["acc"])
                         };
                         // 系统球面算法：results[0]=距离(米)，results[1]=初始方位角(0=北,顺时针)
@@ -372,9 +374,10 @@ namespace AhoChatA
                 nameView.SetTypeface(Android.Graphics.Typeface.DefaultBold, Android.Graphics.TypefaceStyle.Bold);
                 head.AddView(nameView, new LinearLayout.LayoutParams(0, -2, 1f));
 
+                // 只有对端明确上报「正在充电」才显示闪电；未充电时只显示百分比。
                 var badge = new TextView(this)
                 {
-                    Text = "⚡ " + batt, TextSize = 12f, Gravity = GravityFlags.Center
+                    Text = p.Charging ? "⚡ " + batt : batt, TextSize = 12f, Gravity = GravityFlags.Center
                 };
                 badge.SetTextColor(Color.White);
                 badge.Background = RoundRect(BatteryColor.Of(p.Battery), 10, Color.Transparent, 0);

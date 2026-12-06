@@ -6,6 +6,7 @@ using Android.Content.PM;
 using Android.Graphics;
 using Android.Media;
 using Android.OS;
+using Android.Webkit;
 using Android.Views;
 using Android.Widget;
 using Android.Util;
@@ -30,6 +31,8 @@ namespace AhoChatA
         private string type, url, host, title;
         private ImageView img;
         private VideoView video;
+        private WebView web;
+        private bool videoReady;
         private TextView statusTxt;
         private ShareCastClient cast;
         private Handler handler;
@@ -76,6 +79,13 @@ namespace AhoChatA
                 root.AddView(video, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent)
                 { Gravity = GravityFlags.Center });
+
+                // 兜底播放器：部分 ROM 的 MediaPlayer 不接受无限 TS 流（一直"连接中"或直接报错），
+                // 此时改用内置网页播放器的 MSE / WebCodecs 通道。
+                web = new WebView(this);
+                web.Visibility = ViewStates.Gone;
+                root.AddView(web, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
             }
 
             // 顶部信息条（标题 / 通道状态 / 关闭）
@@ -187,13 +197,17 @@ namespace AhoChatA
                 video.SetVideoURI(uri);
                 video.SetOnPreparedListener(new PrepListener(() =>
                 {
+                    if (!alive) return;
+                    videoReady = true;
                     try { video.Start(); } catch { }
                     if (statusTxt != null) statusTxt.Text = L10n.T("App 内硬解");
                 }));
                 video.SetOnErrorListener(new ErrListener(() =>
                 {
-                    if (statusTxt != null) statusTxt.Text = L10n.T("播放失败");
+                    if (alive) FallbackToWeb();
                 }));
+                // TS 是持续流，onPrepared 可能永远不来。7 秒还没首帧就切网页播放器。
+                handler.PostDelayed(() => { if (alive && !videoReady) FallbackToWeb(); }, 7000);
             }
             catch (Exception ex)
             {
@@ -207,6 +221,39 @@ namespace AhoChatA
             // live.ts 是 H.264 TS 流：App 内直接硬解，比浏览器那套 MJPEG 省得多
             var u = (url ?? "").TrimEnd('/');
             return u + "/live.ts";
+        }
+
+        /// <summary>
+        /// 切到内置网页播放器：走 /cam 页面的 MSE / WebCodecs 通道。
+        /// 地址用共享卡片里的原始 URL（例如 http://ip:7790/cam），页面自己会拼 /mse、/frames。
+        /// </summary>
+        private void FallbackToWeb()
+        {
+            if (web == null || videoReady) return;
+            try
+            {
+                web.Settings.JavaScriptEnabled = true;
+                web.Settings.DomStorageEnabled = true;
+                web.Settings.LoadsImagesAutomatically = true;
+                try { web.Settings.MediaPlaybackRequiresUserGesture = false; } catch { }
+                try { web.Settings.SetAppCacheEnabled(true); } catch { }
+                web.SetWebViewClient(new WebClient());
+                video.Visibility = ViewStates.Gone;
+                try { video.StopPlayback(); } catch { }
+                web.Visibility = ViewStates.Visible;
+                web.LoadUrl(url);
+                if (statusTxt != null) statusTxt.Text = L10n.T("兼容模式");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Mchat", "共享观看回退失败：" + ex.Message);
+                if (statusTxt != null) statusTxt.Text = L10n.T("播放失败");
+            }
+        }
+
+        private sealed class WebClient : WebViewClient
+        {
+            public override bool ShouldOverrideUrlLoading(WebView view, string url) { return false; }
         }
 
         private sealed class PrepListener : Java.Lang.Object, MediaPlayer.IOnPreparedListener
@@ -233,6 +280,8 @@ namespace AhoChatA
             try { cast?.Dispose(); } catch { }
             cast = null;
             try { video?.StopPlayback(); } catch { }
+            try { web?.Destroy(); } catch { }
+            web = null;
             base.OnDestroy();
         }
     }

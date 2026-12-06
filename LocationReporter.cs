@@ -32,7 +32,8 @@ namespace AhoChatA
         /// 文本格式化覆盖（由 MchatBridge 注入：设备名 / IP / 电量只有桥接层拿得到）。
         /// 未设置时退回 <see cref="Format"/> 的简版。
         /// </summary>
-        public static Func<DateTime, double, double, string> Formatter;
+        /// <summary>参数依次为：时间、纬度、经度、海拔（米）。</summary>
+        public static Func<DateTime, double, double, double, string> Formatter;
 
         private LocationManager _lm;
         private readonly Action<string> _onFix;      // 参数是格式化好的 L10n.T("HH:mm:ss-纬度,经度")
@@ -198,9 +199,18 @@ namespace AhoChatA
         /// <summary>把坐标格式化成 "18:24:12-23.23,109.032"（纬度在前，与需求示例一致）。</summary>
         public static string Format(DateTime when, double lat, double lon)
         {
-            return when.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
-                 + "-" + lat.ToString("0.######", CultureInfo.InvariantCulture)
-                 + "," + lon.ToString("0.######", CultureInfo.InvariantCulture);
+            return Format(when, lat, lon, 0);
+        }
+
+        /// <summary>三维坐标：时间-纬度,经度,海拔（米），供对端计算高度差。</summary>
+        public static string Format(DateTime when, double lat, double lon, double alt)
+        {
+            var s = when.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+                  + "-" + lat.ToString("0.######", CultureInfo.InvariantCulture)
+                  + "," + lon.ToString("0.######", CultureInfo.InvariantCulture);
+            if (!double.IsNaN(alt) && System.Math.Abs(alt) > 0.01)
+                s += "," + alt.ToString("0.##", CultureInfo.InvariantCulture);
+            return s;
         }
 
         private void Emit(Location loc)
@@ -229,8 +239,9 @@ namespace AhoChatA
                 if (burst && _firstFixAtMs == 0) _firstFixAtMs = SystemClock.ElapsedRealtime();
 
                 var fmt = Formatter;
-                var text = fmt != null ? fmt(now, loc.Latitude, loc.Longitude)
-                                       : Format(now, loc.Latitude, loc.Longitude);
+                double alt = loc.HasAltitude ? loc.Altitude : double.NaN;
+                var text = fmt != null ? fmt(now, loc.Latitude, loc.Longitude, alt)
+                                       : Format(now, loc.Latitude, loc.Longitude, alt);
                 if (_onFix != null)
                 {
                     try { _onFix(text); } catch { }

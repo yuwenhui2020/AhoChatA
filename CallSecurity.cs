@@ -94,5 +94,73 @@ namespace AhoChatA
             inKey = Hkdf.Expand(prk2, Encoding.UTF8.GetBytes(InfoVideo + "|" + peer), 32);
             return true;
         }
+
+        /// <summary>
+        /// 兜底媒体密钥：qaul KK 会话尚未建立时用「已锁定的 Ed25519 身份公钥」做 X25519。
+        /// 这不是公开 ID 派生——对方公钥来自发现包里的完整公钥并与 TOFU 指纹绑定，
+        /// 没有对方私钥的中间人算不出共享秘密。域分隔与双方 ID 排序保证语音/视频、
+        /// 收发方向互不串用，双方派生结果一致。
+        /// </summary>
+        internal static bool IdentityKeyFor(byte[] localQaulSeed, string localId,
+                                            string peerQaulKeyHex, string peerId, bool video,
+                                            out byte[] outKey, out byte[] inKey)
+        {
+            outKey = null; inKey = null;
+            if (localQaulSeed == null || localQaulSeed.Length != 32
+                || string.IsNullOrEmpty(peerQaulKeyHex) || string.IsNullOrEmpty(peerId)) return false;
+            try
+            {
+                var ed = LocalIdentity.Unhex(peerQaulKeyHex);
+                var peerX = ed == null ? null : Curve25519.Ed25519ToX25519Public(ed);
+                if (peerX == null) return false;
+                var priv = Curve25519.Ed25519ToX25519Private(localQaulSeed);
+                var shared = Curve25519.X25519SharedSecret(priv, peerX);
+                if (shared == null) return false;
+
+                bool iAmFirst = string.CompareOrdinal(localId, peerId) <= 0;
+                string a = iAmFirst ? localId : peerId;
+                string b = iAmFirst ? peerId : localId;
+                string pair = a + "|" + b;
+                var prk = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain + "identity|"), shared);
+                var info = (video ? InfoVideo : InfoAudio) + "|" + pair + "|";
+                var forward = Hkdf.Expand(prk, Encoding.UTF8.GetBytes(info + "a2b"), 32);
+                var backward = Hkdf.Expand(prk, Encoding.UTF8.GetBytes(info + "b2a"), 32);
+                // a→b 的密文必须正好是 b 的入站密钥，反之亦然。
+                outKey = iAmFirst ? forward : backward;
+                inKey = iAmFirst ? backward : forward;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>启动自检：两端身份派生一致、方向对称、音视频隔离。</summary>
+        internal static string SelfTest()
+        {
+            try
+            {
+                var a = LocalIdentity.Generate();
+                var b = LocalIdentity.Generate();
+                byte[] ao, ai, bo, bi;
+                if (!IdentityKeyFor(a.QaulSeed, a.MchatId, b.QaulKeyHex, b.MchatId, true, out ao, out ai)
+                    || !IdentityKeyFor(b.QaulSeed, b.MchatId, a.QaulKeyHex, a.MchatId, true, out bo, out bi))
+                    return "通话密钥自检失败：派生失败";
+                if (!Same(ao, bi) || !Same(ai, bo))
+                    return "通话密钥自检失败：收发方向不对称";
+                byte[] av, bv, ignore;
+                if (!IdentityKeyFor(a.QaulSeed, a.MchatId, b.QaulKeyHex, b.MchatId, false, out av, out ignore)
+                    || !IdentityKeyFor(b.QaulSeed, b.MchatId, a.QaulKeyHex, a.MchatId, false, out bv, out ignore))
+                    return "通话密钥自检失败：语音派生失败";
+                if (Same(av, ao) || Same(bv, bo)) return "通话密钥自检失败：音视频未隔离";
+                return "通话身份密钥自检通过：双向对称 / 音视频隔离";
+            }
+            catch (Exception ex) { return "通话密钥自检异常: " + ex.Message; }
+        }
+
+        private static bool Same(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
     }
 }

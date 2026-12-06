@@ -386,6 +386,8 @@ namespace AhoChatA
             {
                 try { Android.Util.Log.Info("E2EE", E2eeV2.SelfTest()); }
                 catch (Exception ex) { Android.Util.Log.Warn("E2EE", "自检异常: " + ex.Message); }
+                try { Android.Util.Log.Info("Call", CallSecurity.SelfTest()); }
+                catch (Exception ex) { Android.Util.Log.Warn("Call", "自检异常: " + ex.Message); }
             });
 
             identity.Changed += OnIdentityChanged;
@@ -458,10 +460,11 @@ namespace AhoChatA
         /// redmi k20
         /// 192.168.1.101|电量:55%
         /// 2026年10月31日
-        /// 23.1231,140.3138
+        /// 23.1231,140.3138,25.6
         /// </code>
+        /// 最后一项是海拔（米）：按三维坐标发送，对端才能算高度差。
         /// </summary>
-        public static string BuildLocationText(DateTime when, double lat, double lon)
+        public static string BuildLocationText(DateTime when, double lat, double lon, double alt)
         {
             string ip = "0.0.0.0";
             int bat = -1;
@@ -475,7 +478,10 @@ namespace AhoChatA
                  + ip + "|" + batText + "\n"
                  + when.ToString(L10n.T("yyyy年M月d日"), System.Globalization.CultureInfo.InvariantCulture) + "\n"
                  + lat.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + ","
-                 + lon.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+                 + lon.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)
+                 + (!double.IsNaN(alt) && System.Math.Abs(alt) > 0.01
+                     ? "," + alt.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)
+                     : "");
         }
 
         /// <summary>
@@ -968,11 +974,30 @@ namespace AhoChatA
         internal bool CallMediaKeys(string mchatId, bool video, out byte[] outKey, out byte[] inKey)
         {
             outKey = null; inKey = null;
+            if (string.IsNullOrEmpty(mchatId)) return false;
+
+            // 优先用 qaul Noise-KK 会话密钥（有前向保密）。
             var qaulPeer = QaulPeerOfMchatId(mchatId);
-            if (string.IsNullOrEmpty(qaulPeer) || qnode == null || qnode.Crypto == null) return false;
-            return video
-                ? CallSecurity.VideoKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey)
-                : CallSecurity.AudioKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey);
+            if (!string.IsNullOrEmpty(qaulPeer) && qnode != null && qnode.Crypto != null)
+            {
+                bool ok = video
+                    ? CallSecurity.VideoKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey)
+                    : CallSecurity.AudioKeyFor(qnode.Crypto, qaulPeer, out outKey, out inKey);
+                if (ok) return true;
+            }
+
+            // KK 会话还没握手完成时，用发现阶段锁定的完整 Ed25519 公钥派生。
+            // 这是「已认证身份」而不是公开 ID：中间人没有对方私钥算不出同一个共享秘密。
+            Peer peer;
+            if (Identity == null || Identity.QaulSeed == null
+                || !peers.TryGetValue(mchatId, out peer) || peer == null
+                || string.IsNullOrEmpty(peer.QaulKeyHex)) return false;
+            var okId = CallSecurity.IdentityKeyFor(Identity.QaulSeed, peerId,
+                                                   peer.QaulKeyHex, mchatId, video,
+                                                   out outKey, out inKey);
+            if (okId)
+                Android.Util.Log.Info("Call", "媒体密钥改用已锁定身份派生（KK 会话未就绪）→ " + mchatId);
+            return okId;
         }
 
         /// <summary>
@@ -8525,6 +8550,21 @@ namespace AhoChatA
                             }
                             catch { hws = ""; }
 
+                            // TCP hello / probe 也必须携带完整的身份指纹。旧实现只把 id/name/port
+                            // 写进 peer 表，qk/qh/sh 会被 UDP 建项留下的值保留；一旦对端先走 TCP
+                            // 建项，qaul 指纹为空，通话密钥派生就会报「安全会话尚未就绪」。
+                            string hqk = Msg.Str(msg, "qk");
+                            string hqh = Msg.Str(msg, "qh");
+                            string hsh = Msg.Str(msg, "sh");
+                            string hbc = Msg.Str(msg, "bc");
+                            int hqp = 0;
+                            try
+                            {
+                                if (msg.TryGetValue("qp", out var hqv) && hqv != null)
+                                    int.TryParse(hqv.ToString(), out hqp);
+                            }
+                            catch { }
+
                             // 中继那边的设备不纳入本地发现：来自中继端点的 hello 标记为 ViaRelay，
                             // 三个设备列表出口会统一过滤，避免远端设备混进「附近设备」。
                             // 本地局域网对端仍按原样登记，连中继不影响局域网发现与聊天。
@@ -8536,6 +8576,11 @@ namespace AhoChatA
                                 if (!string.IsNullOrEmpty(fromAddress)) exist.Address = fromAddress;
                                 if (hport > 0) exist.Port = hport;
                                 if (!string.IsNullOrEmpty(hws)) exist.WebRemote = hws;
+                                if (!string.IsNullOrEmpty(hqk)) exist.QaulKeyShort = hqk;
+                                if (!string.IsNullOrEmpty(hqh)) exist.QaulKeyHex = hqh;
+                                if (!string.IsNullOrEmpty(hsh)) exist.SignKeyHex = hsh;
+                                if (!string.IsNullOrEmpty(hbc)) exist.BitchatId = hbc;
+                                if (hqp > 0) exist.QaulPort = hqp;
                                 exist.ViaRelay = viaRelay;
                                 exist.LastSeen = SysEnv.TickCount;
                             }
@@ -8545,6 +8590,11 @@ namespace AhoChatA
                                 {
                                     Id = hid, Name = hname, Address = fromAddress,
                                     Port = hport > 0 ? hport : DefaultTcpPort,
+                                    QaulPort = hqp,
+                                    BitchatId = hbc,
+                                    QaulKeyShort = hqk,
+                                    QaulKeyHex = hqh,
+                                    SignKeyHex = hsh,
                                     WebRemote = hws,
                                     ViaRelay = viaRelay,
                                     LastSeen = SysEnv.TickCount
@@ -9893,20 +9943,25 @@ namespace AhoChatA
                 }
 
                 bool isNew = !peers.ContainsKey(id);
+                Peer prior;
+                bool had = peers.TryGetValue(id, out prior) && prior != null;
+                // 有些发现包（probe / 旧版 hello / 中继转发）不带完整身份字段。
+                // 整条替换会把已锁定的 qaul 指纹抹掉 → 通话密钥派生失败、E2EE 失去公钥。
+                // 因此这里只在新包明确给出时才覆盖，缺省一律沿用旧值。
                 peers[id] = new Peer
                 {
                     Id = id,
-                    Name = name,
+                    Name = !string.IsNullOrEmpty(name) ? name : (had ? prior.Name : null),
                     Address = remote.Address.ToString(),
                     Port = port,
-                    QaulPort = qport,
-                    BitchatId = bc,
-                    QaulKeyShort = qk,
-                    QaulKeyHex = qh,
-                    SignKeyHex = sh,
-                    RemotePort = rport,
-                    DeviceCode = dcode,
-                    WebRemote = wrem,
+                    QaulPort = qport > 0 ? qport : (had ? prior.QaulPort : 0),
+                    BitchatId = !string.IsNullOrEmpty(bc) ? bc : (had ? prior.BitchatId : null),
+                    QaulKeyShort = !string.IsNullOrEmpty(qk) ? qk : (had ? prior.QaulKeyShort : null),
+                    QaulKeyHex = !string.IsNullOrEmpty(qh) ? qh : (had ? prior.QaulKeyHex : null),
+                    SignKeyHex = !string.IsNullOrEmpty(sh) ? sh : (had ? prior.SignKeyHex : null),
+                    RemotePort = rport > 0 ? rport : (had ? prior.RemotePort : 0),
+                    DeviceCode = !string.IsNullOrEmpty(dcode) ? dcode : (had ? prior.DeviceCode : ""),
+                    WebRemote = !string.IsNullOrEmpty(wrem) ? wrem : (had ? prior.WebRemote : ""),
                     LastSeen = SysEnv.TickCount
                 };
 
@@ -10286,6 +10341,7 @@ namespace AhoChatA
             public long Time;          // 定位采样时间（仅展示用）
             public long ReceivedAt;    // 本机收到该帧的时间（判新鲜度用，避免静止设备被误删）
             public int Battery = -1;   // 设备电量百分比（-1=未知），随位置帧一起广播，供方位雷达显示
+            public bool Charging;      // 是否正在充电：雷达只在充电时显示闪电图标
         }
 
         /// <summary>本机是否正在共享位置（供 UI 判断是否发/撤位置共享卡片）。</summary>
@@ -10599,6 +10655,7 @@ namespace AhoChatA
                     Name = displayName,
                     From = peerId,
                     Battery = DeviceStatus.Battery,
+                    Charging = DeviceStatus.Charging,
                     Time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                 };
             }
@@ -10637,7 +10694,7 @@ namespace AhoChatA
                 ["lat"] = p.Lat, ["lon"] = p.Lon,
                 ["alt"] = p.Alt, ["bearing"] = p.Bearing,
                 ["acc"] = p.Acc, ["time"] = p.Time,
-                ["battery"] = p.Battery
+                ["battery"] = p.Battery, ["charging"] = p.Charging
             };
         }
 
@@ -10723,7 +10780,8 @@ namespace AhoChatA
                 ["bearing"] = p.Bearing, ["acc"] = p.Acc,
                 ["time"] = nowMs,          // 发送时刻：作为对方的新鲜度时间
                 ["fixTime"] = p.Time,      // 定位采样时刻：仅展示
-                ["battery"] = DeviceStatus.Battery
+                ["battery"] = DeviceStatus.Battery,
+                ["charging"] = DeviceStatus.Charging
             };
             // 用 Dictionary 重载 → SealOutgoing + EnqueueOutbound（可靠），不是裸 TCP 广播
             BroadcastFrame(frame, GpsShareConv);
@@ -10762,7 +10820,8 @@ namespace AhoChatA
                     Acc = (float)(double.IsNaN(ReadDouble(header, "acc")) ? 0 : ReadDouble(header, "acc")),
                     Time = ReadLong(header, "fixTime") > 0 ? ReadLong(header, "fixTime") : ReadLong(header, "time"),
                     ReceivedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),  // 以本机收包时刻判新鲜度
-                    Battery = (int)(double.IsNaN(ReadDouble(header, "battery")) ? -1 : ReadDouble(header, "battery"))
+                    Battery = (int)(double.IsNaN(ReadDouble(header, "battery")) ? -1 : ReadDouble(header, "battery")),
+                    Charging = Msg.Bool(header, "charging")
                 };
                 // 若对方时钟偏差很大，仍以本机收包时刻为准（ReceivedAt 上面已设置）。
                 if (string.IsNullOrEmpty(p.From) || p.From == peerId) return;
