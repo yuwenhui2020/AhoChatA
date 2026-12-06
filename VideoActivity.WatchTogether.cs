@@ -33,7 +33,7 @@ namespace AhoChatA
         private int _watchEpisodeIndex = -1;
         private string _watchVKey = "";
         private long _watchLastHardSeek = 0;
-        private int _watchPolling = 0, _watchPollTick = 0;
+        private int _watchPolling = 0;
         private bool _watchOfflineNotified = false, _watchAnchorReady = false;
 
         private void WatchTick()
@@ -41,7 +41,9 @@ namespace AhoChatA
             try { PublishWatchFrame(); } catch { }
             if (!_watchFollowInited) { _watchFollowInited = true; InitWatchFollow(); }
             if (string.IsNullOrEmpty(_watchFollowCard)) return;
-            if (++_watchPollTick >= 2) { _watchPollTick = 0; WatchPoll(); }
+            // 500ms 一帧：宿主机也是 500ms 上报，跟随端轮询周期必须与上报周期对齐，
+            // 之前隔一次才拉会把 500ms 的固有延迟再翻一倍。
+            WatchPoll();
             try { WatchApply(); } catch { }
         }
 
@@ -212,13 +214,13 @@ namespace AhoChatA
             long cur = _exo.PositionMs;
             long drift = want - cur;
             long now = SyncClock.Elapsed;
-            if (Math.Abs(drift) > 1500 && now - _watchLastHardSeek > 1200)
+            if (Math.Abs(drift) > 900 && now - _watchLastHardSeek > 900)
             {
                 _watchLastHardSeek = now;
                 _exo.SetSpeed(1f);
                 _exo.SeekTo(want);
             }
-            else if (Math.Abs(drift) > 120)
+            else if (Math.Abs(drift) > 80)
             {
                 float rate = (float)Math.Max(0.94, Math.Min(1.06, 1 + drift / 6000.0));
                 _exo.SetSpeed(rate);

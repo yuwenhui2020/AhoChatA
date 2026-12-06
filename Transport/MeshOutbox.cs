@@ -69,6 +69,8 @@ namespace AhoChatA
         /// <summary>队列上限。超了就丢最老的，宁可丢也不让内存无限涨。</summary>
         private const int MaxQueue = 300;
         private const int IdleSleepMs = 120;
+        /// <summary>单链路发送硬超时；比一轮广播预算（6s）略宽，覆盖 DNS/中转的最坏情况。</summary>
+        private const int SendTimeoutMs = 10000;
 
         private readonly object gate = new object();
         private readonly List<MeshOutItem> queue = new List<MeshOutItem>();
@@ -231,13 +233,27 @@ namespace AhoChatA
                 string err = "";
                 try
                 {
-                    outcome = Send != null ? Send(item, link) : SendOutcome.Failed;
-                    if (outcome == SendOutcome.Failed) err = "链路返回失败";
+                    // 发送回调是同步的，链路实现里任何一次无超时写操作都会把单工作线程
+                    // 永久占住（表现为「所有消息都发不出去，但界面还能点」）。
+                    // 这里给每次投递加硬上限，超时按失败走退避，工作线程永远能往前走。
+                    var task = System.Threading.Tasks.Task.Run(() =>
+                        Send != null ? Send(item, link) : SendOutcome.Failed);
+                    if (!task.Wait(SendTimeoutMs))
+                    {
+                        outcome = SendOutcome.Failed;
+                        err = "链路发送超时 " + SendTimeoutMs + "ms";
+                    }
+                    else
+                    {
+                        outcome = task.Result;
+                        if (outcome == SendOutcome.Failed) err = "链路返回失败";
+                    }
                 }
                 catch (Exception ex)
                 {
                     outcome = SendOutcome.Failed;
-                    err = ex.Message;
+                    err = ex is AggregateException && ex.InnerException != null
+                        ? ex.InnerException.Message : ex.Message;
                 }
 
                 if (outcome == SendOutcome.Sent)

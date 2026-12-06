@@ -424,6 +424,8 @@ namespace AhoChatA
             public Stream Stream;
             public TcpClient Tcp;
             public readonly object Sync = new object();
+            /// <summary>最近一帧（含 pong）的时间，用于清理半开连接。</summary>
+            public int LastActivity = Environment.TickCount;
         }
 
         private static readonly ConcurrentDictionary<string, WsClient> WsClients
@@ -539,6 +541,7 @@ namespace AhoChatA
                 var wc = new WsClient { PeerId = peerId ?? "", Stream = stream, Tcp = client };
                 var id = Guid.NewGuid().ToString("N");
                 WsClients[id] = wc;
+                EnsureWsWatchdog();
                 try { WsReadLoop(wc); }
                 finally
                 {
@@ -553,6 +556,44 @@ namespace AhoChatA
             finally { try { client.Close(); } catch { } }
         }
 
+        private const int WsPingMs = 30000;
+        private const int WsIdleCloseMs = 90000;
+        private static Thread _wsWatchdog;
+        private static readonly object WsWatchGate = new object();
+
+        /// <summary>
+        /// 半开 WebSocket 看门狗：死连接不会自动触发 ReadByte 返回，
+        /// 每个连接占一条线程且永远留在 WsClients 里。定期 ping，
+        /// 90 秒没有任何帧（含 pong）就关闭，让读循环退出并释放资源。
+        /// </summary>
+        private static void EnsureWsWatchdog()
+        {
+            lock (WsWatchGate)
+            {
+                if (_wsWatchdog != null && _wsWatchdog.IsAlive) return;
+                _wsWatchdog = new Thread(() =>
+                {
+                    while (true)
+                    {
+                        Thread.Sleep(WsPingMs);
+                        var clients = new List<WsClient>(WsClients.Values);
+                        if (clients.Count == 0) return;   // 没有连接就自然退出，不留常驻线程
+                        int now = Environment.TickCount;
+                        foreach (var wc in clients)
+                        {
+                            if (unchecked(now - wc.LastActivity) > WsIdleCloseMs)
+                            {
+                                try { wc.Tcp.Close(); } catch { }
+                                continue;
+                            }
+                            SendWsFrame(wc, Encoding.UTF8.GetBytes("ping"), 9);
+                        }
+                    }
+                }) { IsBackground = true, Name = "relay-ws-watch" };
+                try { _wsWatchdog.Start(); } catch { _wsWatchdog = null; }
+            }
+        }
+
         private static void WsReadLoop(WsClient wc)
         {
             var stream = wc.Stream;
@@ -560,6 +601,7 @@ namespace AhoChatA
             {
                 int b0 = stream.ReadByte();
                 if (b0 < 0) return;
+                wc.LastActivity = Environment.TickCount;   // 客户端任何帧（含 pong）都算存活
                 int b1 = stream.ReadByte();
                 if (b1 < 0) return;
                 int opcode = b0 & 0x0f;

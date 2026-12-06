@@ -185,7 +185,9 @@ namespace AhoChatA
                 {
                     // 上次「彻底退出」的端口/广播释放必须先完成，否则新会话会撞端口，
                     // 或旧的 MusicSync.Stop() 落在新 Start() 之后把新会话一起停掉。
-                    try { if (priorShutdown != null) priorShutdown.Wait(); } catch { }
+                    // 有界等待：上次退出的清理任务即使卡在磁盘/网络上也必须放行本次启动，
+                    // 否则后台服务永远起不来（表现为「重启后局域网/qaul 全都没了」）。
+                    try { if (priorShutdown != null) priorShutdown.Wait(5000); } catch { }
                     StartBackgroundServices(host);
                 }
                 catch (Exception ex)
@@ -449,7 +451,8 @@ namespace AhoChatA
                     // 状态同步清空，真正的端口释放丢后台；下一次启动会先等这个任务完成。
                     _shutdownTask = System.Threading.Tasks.Task.Run(() =>
                     {
-                        try { if (prior != null) prior.Wait(); } catch { }
+                        // 同样有界：旧桥的 Shutdown 若被某个传输层拖住，不能把下一次启动卡死。
+                        try { if (prior != null) prior.Wait(5000); } catch { }
                         try { bridge?.Shutdown(); } catch { }
                         try { MusicSync.Stop(); } catch { }
                         try { web?.Stop(); web?.Dispose(); } catch { }

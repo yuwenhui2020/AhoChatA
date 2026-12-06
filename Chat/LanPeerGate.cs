@@ -20,6 +20,8 @@ namespace AhoChatA
         private const long WindowMs = 20000;
         // 确认有效期：超时后需要重新握手（peer 本身还有独立的 LastSeen 超时）
         private const long FreshMs = 180000;
+        // 被伪造 id 持续刷 hello 时，Pending 不能无限增长；超量先扫掉过期项。
+        private const int MaxPending = 512;
 
         private static readonly object Gate = new object();
         private static readonly Dictionary<string, long> Pending = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -56,6 +58,22 @@ namespace AhoChatA
                     return;
                 }
 
+                if (Pending.Count >= MaxPending)
+                {
+                    var stale = new List<string>();
+                    foreach (var kv in Pending)
+                        if (now - kv.Value > WindowMs) stale.Add(kv.Key);
+                    if (stale.Count == 0 && Pending.Count >= MaxPending)
+                    {
+                        // 全是新鲜 id 时丢最早的一个，保证内存有界（正常局域网不会触发）
+                        string oldest = null;
+                        long oldestAt = long.MaxValue;
+                        foreach (var kv in Pending)
+                            if (kv.Value < oldestAt) { oldestAt = kv.Value; oldest = kv.Key; }
+                        if (oldest != null) Pending.Remove(oldest);
+                    }
+                    else foreach (var k in stale) Pending.Remove(k);
+                }
                 Pending[id] = now;
                 needProbe = true;
             }

@@ -65,6 +65,8 @@ namespace AhoChatA
         /// 真正离线的设备最多多显示一分多钟（发送失败由出站队列退避/熔断兜底）。
         /// </summary>
         private const int PeerTimeoutMs = 90000;
+        /// <summary>单轮局域网/中转投递总预算，防止慢设备串行拖死整个出站队列。</summary>
+        private const int FanoutBudgetMs = 6000;
         /// <summary>
         /// 中继报文的最大年龄：超过就不再转发。
         /// qaul 的未确认表 1 小时过期、DTN 报文带 expires_at，都是同一个取舍 ——
@@ -8637,9 +8639,18 @@ namespace AhoChatA
             var targets = peers.Values
                 .Where(p => now - p.LastSeen < PeerTimeoutMs && !p.ViaRelay && (peerFilter == null || peerFilter(p)))
                 .ToList();
+            // 总投递预算：单台失联设备最多 5s(连接)+5s(写)+0.7s(回执)，
+            // 设备一多就会把单线程出站队列堵到几十秒。这里给整轮广播封顶，
+            // 剩下的设备留给下一轮信标发现后重发，保证聊天不"整体卡死"。
+            long deadline = unchecked(now + FanoutBudgetMs);
             int okCount = 0;
             foreach (var peer in targets)
             {
+                if (unchecked(SysEnv.TickCount - deadline) >= 0)
+                {
+                    Android.Util.Log.Warn("Mchat", "局域网投递超时，剩余设备本轮跳过：" + targets.Count);
+                    break;
+                }
                 try { SendFrameTo(peer, headerJson, body); okCount++; }
                 catch (Exception ex)
                 {
@@ -8651,7 +8662,9 @@ namespace AhoChatA
             // mesh 频道必须留在局域网内：这里按会话再判一次，任何调用方都别想
             // 把 mesh 帧交给中继站 —— 中继只是通信渠道，不承载 mesh 频道流转。
             bool meshLocal = IsMeshConv(conv);
-            if (!skipRelay && !meshLocal) okCount += SendToStaticRelays(headerJson, body, targets);
+            if (!skipRelay && !meshLocal
+                && unchecked(SysEnv.TickCount - deadline) < 0)
+                okCount += SendToStaticRelays(headerJson, body, targets, deadline);
             return okCount;
         }
 
@@ -8661,13 +8674,20 @@ namespace AhoChatA
         /// 私聊帧经中继站广播后，非会话对端设备在 IngestIncoming:4208 按 from 校验丢弃，
         /// 且正文经 SealOutgoing 加密，第三方收不到也解不开，不会泄漏私聊内容。
         /// </summary>
-        private int SendToStaticRelays(string headerJson, byte[] body, List<Peer> excludePeers)
+        private int SendToStaticRelays(string headerJson, byte[] body, List<Peer> excludePeers,
+                                       long deadlineTicks = 0)
         {
+            if (deadlineTicks == 0) deadlineTicks = unchecked(SysEnv.TickCount + FanoutBudgetMs);
             int okCount = 0;
             List<RelayEndpoint> relays;
             lock (staticRelays) relays = new List<RelayEndpoint>(staticRelays);
             foreach (var r in relays)
             {
+                if (unchecked(SysEnv.TickCount - deadlineTicks) >= 0)
+                {
+                    Android.Util.Log.Warn("Mchat", "中转投递超时，剩余中继本轮跳过：" + relays.Count);
+                    break;
+                }
                 bool dup = false;
                 if (excludePeers != null)
                     foreach (var peer in excludePeers)
@@ -8717,7 +8737,10 @@ namespace AhoChatA
             using (var client = ConnectTcp(peer.Address, peer.Port, 4000))
             {
 
-                client.SendTimeout = 60000;
+                // 60 秒写超时会让一条卡死的 TCP 连接把整个出站队列堵住：
+                // BroadcastFrame 是串行投递，一台失联设备就能让所有消息停在队列里。
+                // 小帧在局域网里 5 秒足够；超时按失败处理，交给退避重传。
+                client.SendTimeout = 5000;
                 using (var stream = client.GetStream())
                 {
                     var headerBytes = Encoding.UTF8.GetBytes(headerJson);
@@ -8731,7 +8754,8 @@ namespace AhoChatA
                     // 读不到也不判失败（保持向后兼容）。
                     try
                     {
-                        client.ReceiveTimeout = 3000;
+                        // 回执只是兼容旧设备的可选确认，不能为了它每台机器等 3 秒。
+                        client.ReceiveTimeout = 700;
                         int b = stream.ReadByte();
                         if (b == (byte)'K') { }
                     }

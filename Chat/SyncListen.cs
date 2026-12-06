@@ -38,10 +38,10 @@ namespace AhoChatA
     {
         public enum Mode { Off = 0, Playlist = 1, Sync = 2 }
 
-        private const int TickMs = 250;              // 闭环校正周期
-        private const int DeadbandMs = 120;          // 小于它不校正
-        private const int HardSeekMs = 1500;         // 大于它才硬 seek
-        private const int HardSeekCooldownMs = 1200;
+        private const int TickMs = 200;              // 闭环校正周期（配合 500ms patch）
+        private const int DeadbandMs = 80;           // 小于它不校正，越窄越同步
+        private const int HardSeekMs = 900;          // 大于它才硬 seek
+        private const int HardSeekCooldownMs = 1000;
         private const int MaxRetries = 3;
         private const long MaxAgeMs = 15000;         // 时钟异常时的锚点年龄上限
 

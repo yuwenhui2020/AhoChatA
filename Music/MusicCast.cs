@@ -37,9 +37,10 @@ namespace AhoChatA.Music{
         private const int HeartbeatMs = 10000;    // 状态心跳
         // 同步听要靠 patch 的 position 校正进度：20 秒一次太稀，对端会明显跑偏。
         // patch 帧不含封面/歌词/列表，只有几百字节。没有跟随者时 4 秒一次足够；
-        // SyncClock 探测到有人在对时，就自动加密到 1.2 秒，把最大误差压到亚秒级。
+        // SyncClock 探测到有人在对时，就自动加密到 500ms；patch 只有几百字节，
+        // 局域网内完全可以承受。再配合跟随端 200ms 闭环，误差可压到 200ms 量级。
         private const int CardRefreshMs = 4000;
-        private const int CardRefreshSyncMs = 1200;
+        private const int CardRefreshSyncMs = 500;
         private const int RemoteTimeoutMs = 35000;
 
         private static bool _started;

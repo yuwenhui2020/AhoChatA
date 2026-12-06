@@ -94,6 +94,8 @@ namespace AhoChatA
         // 媒体加密：密钥来自 qaul Noise-KK 已认证会话（不再是公开 ID 派生）
         private AesGcm _mediaCipher;
         private byte[] _mediaKey;      // 32 字节密钥（AES-256-GCM）
+        // AAD 绑定通话双方身份，防止把 A 与 B 的语音包原样投给 C 的另一通会话。
+        private byte[] _mediaAad;
         private byte[] _mediaNonce;    // 12 字节 nonce 前缀（随机 4 字节 + 序号 8 字节）
         private long _sendSeq = 0;     // 发送序列号（用于 nonce 生成）
         private long _recvSeq = 0;     // 已认证通过的最大接收序号（滑动窗口右端）
@@ -373,13 +375,17 @@ namespace AhoChatA
                 return;
             }
             byte[] videoKey = CombineCallKeys(vout, vin);
+            string me = "";
+            try { me = _bridge != null ? (_bridge.SelfId ?? "") : ""; } catch { }
+            string videoBinding = string.CompareOrdinal(me, s.PeerId) <= 0
+                ? me + "|" + s.PeerId : s.PeerId + "|" + me;
 
             try
             {
                 if (_vrx == null)
                 {
                     _vrx = new CallVideoReceiver(VideoPort);
-                    _vrx.SetKey(videoKey);
+                    _vrx.SetKey(videoKey, videoBinding);
                     // 连续丢帧 / 解码停滞时请对端立刻补一个关键帧（PLI），别干等下一个周期 IDR
                     _vrx.OnNeedKeyFrame += () =>
                     {
@@ -405,7 +411,7 @@ namespace AhoChatA
                 if (_vtx == null && _localPreview != null)
                 {
                     _vtx = new CallVideoSender(_ctx, s.PeerIp, VideoPort);
-                    _vtx.SetKey(videoKey);
+                    _vtx.SetKey(videoKey, videoBinding);
                     // 中继兜底：视频分片在 UDP 直连之外再经路径发一份（非直达场景可见）
                     var relay = MediaRelay;
                     if (relay != null)
@@ -848,6 +854,7 @@ namespace AhoChatA
                 _mediaCipher?.Dispose();
                 _mediaCipher = null;
                 _mediaKey = null;
+                _mediaAad = null;
                 _mediaNonce = null;
             }
 
@@ -982,6 +989,7 @@ private bool InitMediaCrypto()
     {
         _mediaCipher?.Dispose();
         _mediaCipher = null;
+        _mediaAad = null;
 
         byte[] outKey, inKey;
         string peerId;
@@ -997,6 +1005,13 @@ private bool InitMediaCrypto()
         if (outKey == null || inKey == null || outKey.Length < 32 || inKey.Length < 32) return false;
 
         _mediaKey = CombineCallKeys(outKey, inKey);
+        // 双方各自按字典序拼接，得到完全相同的 AAD；中间人即使拿到旧通话密文
+        // 也无法把它注入到另一对用户的会话里。
+        string me = "";
+        try { me = _bridge != null ? (_bridge.SelfId ?? "") : ""; } catch { }
+        string a = string.CompareOrdinal(me, peerId) <= 0 ? me : peerId;
+        string b = string.CompareOrdinal(me, peerId) <= 0 ? peerId : me;
+        _mediaAad = System.Text.Encoding.UTF8.GetBytes("AhoChat/call/audio/v2|" + a + "|" + b);
         _mediaNonce = new byte[12];
         using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(_mediaNonce, 0, 4);
         _sendSeq = 0;
@@ -1029,7 +1044,7 @@ private byte[] EncryptMediaPacket(byte[] plaintext)
         
         var ciphertext = new byte[plaintext.Length + 16]; // 16 字节 tag
         var tag = new byte[16];
-        _mediaCipher.Encrypt(nonce, plaintext, ciphertext, tag);
+        _mediaCipher.Encrypt(nonce, plaintext, ciphertext, tag, _mediaAad);
         
         // 组合：nonce(12) + ciphertext + tag(16)
         var result = new byte[12 + ciphertext.Length + 16];
@@ -1072,7 +1087,7 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
         var plaintext = new byte[ciphertextLen];
         try
         {
-            _mediaCipher.Decrypt(nonce, ciphertext, tag, plaintext);
+            _mediaCipher.Decrypt(nonce, ciphertext, tag, plaintext, _mediaAad);
             // 认证通过才提交窗口：seq 超过右端就整体左移并置位，落后则按位差置位。
             if (seq > _recvSeq)
             {

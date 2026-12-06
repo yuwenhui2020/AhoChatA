@@ -35,16 +35,25 @@ namespace AhoChatA
     internal sealed class VideoSeal
     {
         private readonly byte[] _key;
-        private static readonly byte[] Aad = System.Text.Encoding.UTF8.GetBytes("AhoChat/video/v1");
+        private readonly byte[] _aad;
 
-        internal VideoSeal(byte[] key) { _key = key; }
+        /// <summary>
+        /// binding 是双方按字典序拼接的 PeerId：两端结果相同，
+        /// 但把 A-B 的密文投给 C-D 时会因 AAD 不匹配而认证失败。
+        /// </summary>
+        internal VideoSeal(byte[] key, string binding)
+        {
+            _key = key;
+            _aad = System.Text.Encoding.UTF8.GetBytes(
+                "AhoChat/call/video/v2|" + (binding ?? ""));
+        }
 
         internal byte[] Seal(byte[] plain)
         {
             if (_key == null || plain == null) return null;
             var nonce = new byte[12];
             using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(nonce);
-            var ct = ChaCha20Poly1305.Seal(_key, nonce, plain, Aad);
+            var ct = ChaCha20Poly1305.Seal(_key, nonce, plain, _aad);
             var result = new byte[12 + ct.Length];
             Array.Copy(nonce, 0, result, 0, 12);
             Array.Copy(ct, 0, result, 12, ct.Length);
@@ -58,7 +67,7 @@ namespace AhoChatA
             Array.Copy(wire, 0, nonce, 0, 12);
             var ct = new byte[wire.Length - 12];
             Array.Copy(wire, 12, ct, 0, ct.Length);
-            return ChaCha20Poly1305.Open(_key, nonce, ct, Aad);
+            return ChaCha20Poly1305.Open(_key, nonce, ct, _aad);
         }
     }
 
@@ -123,7 +132,8 @@ namespace AhoChatA
         internal string PeerIdForRelay;
 
         /// <summary>注入视频加密密钥；未注入前不会发出任何视频包。</summary>
-        public void SetKey(byte[] key) { _seal = key == null ? null : new VideoSeal(key); }
+        public void SetKey(byte[] key, string binding = null)
+        { _seal = key == null ? null : new VideoSeal(key, binding); }
 
         private Thread _drain;
         private volatile bool _alive;
@@ -621,7 +631,8 @@ namespace AhoChatA
         private volatile VideoSeal _seal;   // 由 VoiceCallManager 注入已认证会话密钥
 
         /// <summary>注入视频解密密钥；未注入前收到的包一律丢弃。</summary>
-        public void SetKey(byte[] key) { _seal = key == null ? null : new VideoSeal(key); }
+        public void SetKey(byte[] key, string binding = null)
+        { _seal = key == null ? null : new VideoSeal(key, binding); }
 
         private MediaCodec _dec;
         private Surface _surface;
@@ -631,6 +642,11 @@ namespace AhoChatA
         private readonly Dictionary<uint, Frame> _frames = new Dictionary<uint, Frame>();
         private Frame _ready;         // 待解码的最新整帧
         private uint _lastDecoded;
+        // 视频重放窗口：记录最近完整组好的帧号，杜绝旧帧密文被原样重放刷屏。
+        // UDP 乱序仍在窗口内允许，超过窗口的"远古帧"直接拒收。
+        private const int VideoReplayWindow = 256;
+        private readonly HashSet<uint> _seenFrames = new HashSet<uint>();
+        private readonly Queue<uint> _seenOrder = new Queue<uint>();
         private int _fps, _fpsCount;
         private DateTime _fpsAt = DateTime.Now;
 
@@ -760,6 +776,11 @@ namespace AhoChatA
                 {
                     long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
 
+                    // ⓪ 重放过滤：远古帧与已完整收过的帧一律丢弃。
+                    //    分片级去重靠 f.Parts[idx] != null，这里只管整帧重放。
+                    if (_lastDecoded > VideoReplayWindow && fid < _lastDecoded - VideoReplayWindow) return;
+                    if (_seenFrames.Contains(fid)) return;
+
                     // ① 超时淘汰：丢过一片的帧永远组不满，必须按时间清掉；
                     //    否则它们会一直占着字典，进而触发整体 Clear 把新帧也清掉。
                     if (_frames.Count > 0)
@@ -813,6 +834,18 @@ namespace AhoChatA
                     if (f.Got == f.Total)
                     {
                         _frames.Remove(fid);
+                        // 只有完整且通过 AEAD 的帧才记入重放窗口；残缺帧不占名额。
+                        if (!_seenFrames.Add(fid))
+                        {
+                            _lostFrames++;
+                            return;
+                        }
+                        _seenOrder.Enqueue(fid);
+                        while (_seenOrder.Count > VideoReplayWindow)
+                        {
+                            uint old = _seenOrder.Dequeue();
+                            _seenFrames.Remove(old);
+                        }
                         if (f.Id > _lastDecoded)
                         {
                             // ③ 组帧：按各分片实际长度拼接

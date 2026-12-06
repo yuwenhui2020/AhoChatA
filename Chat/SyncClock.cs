@@ -35,7 +35,12 @@ namespace AhoChatA
         public const string KindPong = "syncpong";
 
         private const int SampleWindow = 8;
-        private const int ProbeMs = 2000;
+        // 1 秒一次对时：一起听 patch 已加密到 500ms，时钟样本也要跟上，
+        // 否则 offset 停留在几秒前，进度闭环会一直追着旧偏差跑。
+        private const int ProbeMs = 1000;
+        // 旧样本过期：NTP 的最小 RTT 选择只在链路条件相近时成立，
+        // 网络从 WiFi 切到热点后旧样本会给出严重过时的 offset。
+        private const long SampleTtlMs = 20000;
         private const int FollowerTtlMs = 30000;
         private const int HttpTimeoutMs = 1200;
         private const long MaxRttMs = 5000;
@@ -292,7 +297,10 @@ namespace AhoChatA
 
             lock (_lock)
             {
-                _samples.Add(new Sample { Offset = off, Rtt = rtt, At = UtcNow });
+                long now = UtcNow;
+                _samples.Add(new Sample { Offset = off, Rtt = rtt, At = now });
+                for (int i = _samples.Count - 1; i >= 0; i--)
+                    if (now - _samples[i].At > SampleTtlMs) _samples.RemoveAt(i);
                 while (_samples.Count > SampleWindow) _samples.RemoveAt(0);
                 Sample best = null;
                 foreach (var s in _samples)

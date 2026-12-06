@@ -54,6 +54,11 @@ namespace AhoChatA
         private View pageMessages, pageChat, pageDevices, pageServices, pageMe;
         private LinearLayout devicesBox, servicesBox, meBox, bottomNav;
 
+        // 高频状态事件（peers/network/其它会话消息）合并刷新：
+        // 原实现每个信标都 RemoveAllViews + 重建整张会话列表，设备一多就把主线程打满。
+        private Handler _uiCoalesce;
+        private bool _uiRefreshPending;
+
         // 设备页的自动刷新（见 StartDeviceWatch）
         private Handler _devTick;
         private string _devicesSig = "";
@@ -1291,7 +1296,7 @@ namespace AhoChatA
                             var msg = payload as Dictionary<string, object>;
                             if (msg == null) return;
                             if (Msg.IsControl(msg)) return;
-                            if (Msg.Conv(msg) != currentConv) { RefreshConversations(); return; }
+                            if (Msg.Conv(msg) != currentConv) { QueueUiRefresh(); return; }
                             AppendMessage(msg);
                             // 正在看这个会话：把未读清零（否则自己收到的消息会一直挂红点）
                             bridge.SetActiveConv(currentConv);
@@ -1342,21 +1347,18 @@ namespace AhoChatA
                         }
                         case "convrename":
                         case "convremove":
-                            // 对端重命名/移除了会话：立即刷新会话条（名称全局一致）
-                            RefreshConversations();
-                            UpdateHeader();
+                            // 对端重命名/移除了会话：合并到同一批 UI 刷新
+                            QueueUiRefresh();
                             break;
                         case "peers":
                         case "ready":
                         case "network":
                         case "channel":
-                            UpdateHeader();
+                        case "fullchannel":
+                            QueueUiRefresh();
                             break;
                         case "fullchannel-needed":
                             ShowFullChannelPrompt();
-                            break;
-                        case "fullchannel":
-                            UpdateHeader();
                             break;
                         case "error":
                         {
@@ -1812,6 +1814,24 @@ namespace AhoChatA
                 txtSubtitle.Text = sub;
             }
             catch { }
+        }
+
+        /// <summary>
+        /// 把 150ms 内的多次状态/会话变更合并为一次重建。
+        /// 局域网信标、qaul 邻居事件和多个会话同时来消息时，原实现会连续重建
+        /// 几十次会话列表，主线程直接被拖住；这里只保留最后一次结果。
+        /// </summary>
+        private void QueueUiRefresh()
+        {
+            if (_uiCoalesce == null) _uiCoalesce = new Handler(Looper.MainLooper);
+            if (_uiRefreshPending) return;
+            _uiRefreshPending = true;
+            _uiCoalesce.PostDelayed(() =>
+            {
+                _uiRefreshPending = false;
+                try { RefreshConversations(); } catch { }
+                try { UpdateHeader(); } catch { }
+            }, 150);
         }
 
         private void RefreshConversations()

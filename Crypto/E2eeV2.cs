@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using Android.Content;
 using Newtonsoft.Json;
 
@@ -43,6 +44,12 @@ namespace AhoChatA
             new Dictionary<string, HashSet<ulong>>(StringComparer.Ordinal);
 
         public Action<string> OnLog;
+
+        // 状态持久化节流：原来每条消息都在发送/接收线程上序列化整张表并 Apply()，
+        // 联系人/会话一多就会拖慢发送与 UI。改为打脏标记，后台合并落盘。
+        private bool stateDirty;
+        private int saveScheduled;
+        private const int SaveDebounceMs = 1500;
 
         private sealed class TofuRecord
         {
@@ -136,7 +143,26 @@ namespace AhoChatA
             catch (Exception ex) { Log("读取 E2EE 状态失败: " + ex.Message); }
         }
 
-        private void SaveState()
+        /// <summary>合并短时间内的多次状态变更，后台统一落盘；调用方不阻塞。</summary>
+        private void MarkDirty()
+        {
+            lock (gate) stateDirty = true;
+            if (context == null || Interlocked.Exchange(ref saveScheduled, 1) != 0) return;
+            System.Threading.Tasks.Task.Run(async () =>
+            {
+                try { await System.Threading.Tasks.Task.Delay(SaveDebounceMs).ConfigureAwait(false); }
+                catch { }
+                Interlocked.Exchange(ref saveScheduled, 0);
+                lock (gate)
+                {
+                    if (!stateDirty) return;
+                    stateDirty = false;
+                    SaveStateNow();
+                }
+            });
+        }
+
+        private void SaveStateNow()
         {
             if (context == null) return;
             try
@@ -220,6 +246,24 @@ namespace AhoChatA
                 if (tofu.TryGetValue(peerId ?? "", out rec) && !string.IsNullOrEmpty(rec.Ed))
                 {
                     var pinned = LocalIdentity.Unhex(rec.Ed);
+                    if (pinned == null)
+                    {
+                        // 兼容旧版误写成 Base64 的 TOFU 记录：就地升级为 Hex，
+                        // 否则升级后所有已建立信任的私聊都会在第二句话被拒。
+                        byte[] legacy = Unb64(rec.Ed);
+                        if (legacy != null && legacy.Length == 32)
+                        {
+                            pinned = legacy;
+                            rec.Ed = LocalIdentity.Hex(legacy);
+                            if (!string.IsNullOrEmpty(rec.X))
+                            {
+                                byte[] lx = Unb64(rec.X);
+                                if (lx != null && lx.Length == 32) rec.X = LocalIdentity.Hex(lx);
+                            }
+                            stateDirty = true;
+                            MarkDirty();
+                        }
+                    }
                     // 设备发现给出了新公钥：只有与已锁定指纹一致才接受，绝不静默改信。
                     if (fromResolver == null || BytesEqual(fromResolver, pinned)) return pinned;
                     return null;
@@ -321,8 +365,9 @@ namespace AhoChatA
                 sendSeq.TryGetValue(conv, out cur);
                 seq = cur + 1;
                 sendSeq[conv] = seq;
-                SaveState();
+                stateDirty = true;
             }
+            MarkDirty();
 
             var ephSeed = Curve25519.RandomSeed();
             var ephPub = Curve25519.X25519PublicKey(ephSeed);
@@ -415,12 +460,9 @@ namespace AhoChatA
                 return -1;
             }
 
-            if (!CheckReplay(conv + "|" + expectedPeer, f.S))
-            {
-                error = "E2EE 重放消息已丢弃";
-                return -1;
-            }
-
+            // 重放窗口必须在 AEAD 认证通过之后才提交：
+            // 头部字段全是公开的，攻击者可以伪造一个 seq 很大的无效密文，
+            // 旧实现会先把它记进窗口，导致随后真正到达的同序号消息被当成重放丢弃（DoS）。
             var staticShared = Curve25519.X25519SharedSecret(local.XPriv, peerX);
             var ephShared = Curve25519.X25519SharedSecret(local.XPriv, Unb64(f.E));
             var key = DeriveKey(staticShared, ephShared, f.S);
@@ -431,21 +473,31 @@ namespace AhoChatA
                 return -1;
             }
 
+            if (!CommitReplay(conv + "|" + expectedPeer, f.S))
+            {
+                error = "E2EE 重放消息已丢弃";
+                return -1;
+            }
+
             lock (gate)
             {
+                // 必须与 PeerEdPublic 的读取方式一致（Unhex），否则第二条消息起就因
+                // "锁定指纹解析失败" 被拒 —— 首条消息能过只是因为那时还没有 TOFU 记录。
                 tofu[expectedPeer] = new TofuRecord
                 {
-                    Ed = B64(peerEd),
-                    X = B64(peerX),
+                    Ed = LocalIdentity.Hex(peerEd),
+                    X = LocalIdentity.Hex(peerX),
                     At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                 };
-                SaveState();
+                stateDirty = true;
             }
+            MarkDirty();
             payloadJson = Encoding.UTF8.GetString(plain);
             return 1;
         }
 
-        private bool CheckReplay(string key, ulong seq)
+        /// <summary>只有签名与 AEAD 都通过后才推进重放窗口，避免未认证帧污染状态。</summary>
+        private bool CommitReplay(string key, ulong seq)
         {
             lock (gate)
             {
@@ -462,7 +514,8 @@ namespace AhoChatA
                     // 窗口内未见过的小序号仍可接收（乱序到达），重复或过旧的一律拒绝。
                     if (win.Contains(seq) || high - seq >= ReplayWindow) return false;
                     win.Add(seq);
-                    SaveState();
+                    stateDirty = true;
+                    MarkDirty();
                     return true;
                 }
                 recvHigh[key] = seq;
@@ -473,9 +526,16 @@ namespace AhoChatA
                     foreach (var s in win) if (s < min) min = s;
                     win.Remove(min);
                 }
-                SaveState();
+                stateDirty = true;
+                MarkDirty();
                 return true;
             }
+        }
+
+        private static string EncodeFrame(Frame f)
+        {
+            return Prefix + Convert.ToBase64String(
+                Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(f)));
         }
 
         /* ===================== 状态展示 ===================== */
@@ -555,7 +615,26 @@ namespace AhoChatA
                 if (mb.Open(conv, wire, out replay, out err) != -1)
                     return "自检失败：重放未被拒绝";
 
-                return "E2EE v2 自检通过：双方一致 / 篡改拒绝 / 重放拒绝";
+                // 签名有效但密文无效的"高序号毒帧"不得污染重放窗口，
+                // 否则随后真正到达的小序号消息会被误杀。
+                var poisonWire = ma.Seal(conv, b.MchatId, "selftest-poison", "will-be-corrupted");
+                var poison = JsonConvert.DeserializeObject<Frame>(
+                    Encoding.UTF8.GetString(Unb64(poisonWire.Substring(Prefix.Length))));
+                poison.S = 9000;
+                poison.D = B64(new byte[48]);
+                poison.G = B64(Curve25519.Ed25519Sign(a.SignSeed, SignInput(poison)));
+                string ignored;
+                int poisonResult = mb.Open(conv, EncodeFrame(poison), out ignored, out err);
+                if (poisonResult != -1)
+                    return "自检失败：伪造密文未被拒绝 result=" + poisonResult;
+                string poisonErr = err;
+
+                var nextWire = ma.Seal(conv, b.MchatId, "selftest-next", "after-poison");
+                string next;
+                if (mb.Open(conv, nextWire, out next, out err) != 1 || next != "after-poison")
+                    return "自检失败：无效高序号帧污染了重放窗口 poisonErr=" + poisonErr + " nextErr=" + err;
+
+                return "E2EE v2 自检通过：双方一致 / 篡改拒绝 / 重放拒绝 / 毒帧不污染窗口";
             }
             catch (Exception ex)
             {
