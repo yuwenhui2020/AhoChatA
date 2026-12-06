@@ -225,6 +225,9 @@ namespace AhoChatA
             bool video = s.Mode == CallMode.Video;
             _title.Text = (s.FromMe ? L10n.T("去电 · ") : L10n.T("来电 · ")) + (video ? L10n.T("视频通话") : L10n.T("语音通话"));
             _peer.Text = s.PeerName ?? s.PeerId ?? "";
+            // 经中继/多跳时在对端名下显示消息路径（直连/未发现路径时不显示，避免打扰）
+            if (!string.IsNullOrEmpty(s.RouteText))
+                _peer.Text = (s.PeerName ?? s.PeerId ?? "") + "\n" + s.RouteText;
             _note.Text = s.Note ?? "";
             _note.Visibility = s.Phase == CallPhase.Active ? ViewStates.Gone : ViewStates.Visible;
             _placeholder.Visibility = (s.Phase == CallPhase.Active && video) ? ViewStates.Gone : ViewStates.Visible;

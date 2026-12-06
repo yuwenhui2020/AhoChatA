@@ -60,8 +60,13 @@ namespace AhoChatA
     /// </summary>
     public sealed class MeshRouter
     {
-        /// <summary>最多中转几跳。4 跳足够覆盖「蓝牙 + P2P + qaul」的典型拓扑，又不至于把网刷爆。</summary>
-        public const int MaxHop = 4;
+        /// <summary>
+        /// 最多中转几跳。2026-12-06 按需求从 4 提到 10：
+        /// 多网段广而告之时，10 跳能覆盖「蓝牙 + P2P + 局域网 + qaul」串联的更长拓扑；
+        /// 网络风暴由跳数封顶 + id 去重 + 令牌桶 + 单来源限速四道闸共同约束，不放宽其余闸门。
+        /// 接收端的规则是：hop&gt;10 且目标不是自己才丢弃，目标是自己仍照常投递。
+        /// </summary>
+        public const int MaxHop = 10;
 
         /// <summary>连续失败多少次就熔断这条链路。</summary>
         private const int CircuitThreshold = 3;

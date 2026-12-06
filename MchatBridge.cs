@@ -233,6 +233,12 @@ namespace AhoChatA
         private readonly MchatCrypto lc1 = new MchatCrypto();
 
         /// <summary>
+        /// E2EE v2：私聊逐消息 X25519 临时密钥 + Ed25519 身份绑定。
+        /// 与 LC1 并列：LC1 继续负责频道口令与旧消息兼容，E2EE v2 只接管私聊正文。
+        /// </summary>
+        private E2eeV2 e2ee;
+
+        /// <summary>
         /// Mchat 中间层：夹在「聊天室」与「通信渠道」之间。
         ///   1) 出门前统一过 LC1 → qaul 通信频道上看不到任何明文（隔除窥视）；
         ///   2) 自带设备发现：周期性广播加密信标并经 qaul 中继扩散，
@@ -248,6 +254,13 @@ namespace AhoChatA
         /// 「A—蓝牙—B—P2P—C，D—qaul—B」这种拓扑才能四个人同时聊天而不刷屏。
         /// </summary>
         private readonly MeshRouter mesh = new MeshRouter();
+        /// <summary>
+        /// DHT 源路由表：内存态、不落盘，从消息的 path 轨迹学习「到某 id 的最短路径」。
+        /// 启动时为空、退出 Clear()，容量与 TTL 见 Transport/DhtRouteTable.cs。
+        /// </summary>
+        private readonly DhtRouteTable dhtRoutes = new DhtRouteTable();
+        /// <summary>音视频媒体帧的中继叠加层：非直达时把已加密媒体包经中继/多跳送达。</summary>
+        private readonly CallMediaRelay callMediaRelay = new CallMediaRelay();
         /// <summary>出站队列：单线程发送 + 退避重传。见 Transport/MeshOutbox.cs。</summary>
         private readonly MeshOutbox outbox;
 
@@ -361,6 +374,18 @@ namespace AhoChatA
             }
             Android.Util.Log.Info("Mchat", "本机 peerId=" + peerId);
             displayName = LoadDisplayName();
+
+            // E2EE v2：公钥解析接局域网发现表；qaul 私聊直接用 PeerId 内嵌公钥。
+            e2ee = new E2eeV2(context, identity.Current, peerId, E2eePeerEdPublic);
+            e2ee.OnLog = m => Android.Util.Log.Info("E2EE", m);
+            // 启动时跑一次纯本地自检：双方派生一致 / 篡改拒绝 / 重放拒绝。
+            // 失败只写日志，不弹窗打扰用户；日志用 E2EE 标签便于真机排查。
+            Task.Run(() =>
+            {
+                try { Android.Util.Log.Info("E2EE", E2eeV2.SelfTest()); }
+                catch (Exception ex) { Android.Util.Log.Warn("E2EE", "自检异常: " + ex.Message); }
+            });
+
             identity.Changed += OnIdentityChanged;
 
             // 初始化统一去重引擎
@@ -407,6 +432,14 @@ namespace AhoChatA
             p2p.OnGroupChanged = ok => Emit("p2p", GetP2pStatus());
 
             voiceCall = new VoiceCallManager(context, this);
+
+            // 媒体中继叠加层接线：通话模块在 UDP 直连不可达时把已加密媒体包交给它；
+            // 它经静态中继/多跳送达，收到对端媒体帧后解密仍由通话模块负责。
+            callMediaRelay.SelfId = () => peerId;
+            callMediaRelay.SelfIp = () => SelfLanIp();
+            callMediaRelay.Sender = SendCallMediaFrame;
+            callMediaRelay.Deliver = DeliverCallMedia;
+            voiceCall.MediaRelay = callMediaRelay;
 
             // 定位消息文本：设备名 / IP|电量 / 日期 / 纬度,经度（设备信息只有这里拿得到）
             LocationReporter.Formatter = BuildLocationText;
@@ -695,12 +728,234 @@ namespace AhoChatA
             }
         }
 
+        #region 音视频媒体帧的中继叠加层（非直达时走路径）
+
+        /// <summary>
+        /// 发送一个已端到端加密的媒体包。先查到目标的路由：命中且经中继则只投该中继，
+        /// 未命中则投递给所有静态中继（它们会广播给全网）。轻量直发，不进重传队列。
+        /// </summary>
+        private void SendCallMediaFrame(string to, string media, byte[] cipherPacket)
+        {
+            if (string.IsNullOrEmpty(to) || cipherPacket == null || cipherPacket.Length == 0) return;
+            try
+            {
+                var path = new List<string> { peerId };
+                var ips = new List<string> { SelfLanIp() ?? "" };
+                var best = dhtRoutes.Best(to);
+                string header;
+                if (best != null && best.Hops > 0)
+                {
+                    // 命中路由：带上完整正向路径，沿途节点按 path 逐跳转发（源路由）
+                    header = callMediaRelay.Build(to, media, cipherPacket, best.Path, best.PathIps, 0);
+                }
+                else
+                {
+                    // 未命中：只带自己一跳，靠中继广播 + 逐跳学习扩散
+                    header = callMediaRelay.Build(to, media, cipherPacket, path, ips, 0);
+                }
+                // 媒体帧直投静态中继（不经 outbox，避免重传堆积）
+                SendToStaticRelays(header, null, null);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("CallMedia", "发送媒体帧失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 收到 callmedia 帧：目标是自己 → 解密播放；否则按路由逐跳转发。
+        /// 由 OnFrameReceived 分派进来。
+        /// </summary>
+        private void HandleCallMediaFrame(Dictionary<string, object> msg, string source)
+        {
+            try
+            {
+                var mid = Msg.Str(msg, "id");
+                string to = Msg.Str(msg, "to");
+                int hop = 0;
+                try { hop = (int)Msg.Num(msg, "hop"); } catch { }
+
+                // 目标是自己：先按 id 去重（中继可能经多条路径送来同一帧），
+                // 再交给通话模块解密（body 是端到端密文，本机有媒体密钥）
+                if (string.Equals(to, peerId, StringComparison.Ordinal))
+                {
+                    if (!callMediaRelay.MarkSeen(mid)) return;
+                    var data = CallMediaRelay.CipherOf(msg);
+                    if (data != null) callMediaRelay.Deliver?.Invoke(Msg.Str(msg, "media"), data);
+                    return;
+                }
+
+                // 中转：跳数封顶 + id 去重 + 非目标才转发
+                if (hop >= MeshRouter.MaxHop) return;
+                if (!callMediaRelay.MarkSeen(mid)) return;
+
+                // 记录整条路径（含每跳 IP）：每个转发者追加自己，供后续学习回程路径
+                var path = DhtRouteTable.PathOf(msg);
+                var ips = DhtRouteTable.PathIpsOf(msg);
+                var from = Msg.Str(msg, "from");
+                if (!string.IsNullOrEmpty(from))
+                    dhtRoutes.Learn(peerId, from, path, source ?? ChanLink.Relay, ips, Msg.Str(msg, "fromIp"), null);
+                RouteProbe.AppendHop(msg, peerId, SelfLanIp());
+
+                // 中继是广播模型：所有连同一中继的设备都能收到，无需逐跳精确投递
+                var forward = JsonConvert.SerializeObject(msg);
+                SendToStaticRelays(forward, null, null);
+                // 若本地有其它链路（局域网/P2P），也尝试泛洪，扩大到达概率
+                try { BroadcastFrame(forward, null, null, true); } catch { }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("CallMedia", "中转媒体帧失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>把解密后的中继媒体密文喂给通话模块（由委托回调）。</summary>
+        private void DeliverCallMedia(string media, byte[] cipherPacket)
+        {
+            try
+            {
+                if (voiceCall == null) return;
+                voiceCall.FeedRelayMedia(media, cipherPacket);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("CallMedia", "投递媒体帧失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 收到 routeprobe：若目标是自己 → 构造 routepack 原路带回；
+        /// 否则追加自己一跳后继续泛洪（跳数封顶 + id 去重）。
+        /// 同时从到达路径被动学习到发起方的路由。
+        /// </summary>
+        private void HandleRouteProbe(Dictionary<string, object> msg, string source)
+        {
+            try
+            {
+                var mid = Msg.Str(msg, "id");
+                string to = Msg.Str(msg, "to");
+                var from = Msg.Str(msg, "from");
+                var path = DhtRouteTable.PathOf(msg);
+                var ips = DhtRouteTable.PathIpsOf(msg);
+                int hop = 0;
+                try { hop = (int)Msg.Num(msg, "hop"); } catch { }
+
+                // 被动学习：这条探测帧的到达路径 = 到发起方 / 各经手节点的回程
+                if (!string.IsNullOrEmpty(from))
+                    dhtRoutes.Learn(peerId, from, path, source, ips, Msg.Str(msg, "fromIp"), null);
+
+                if (string.Equals(to, peerId, StringComparison.Ordinal))
+                {
+                    var pack = RouteProbe.BuildPack(msg, peerId, SelfLanIp());
+                    SendToStaticRelays(pack, null, null);
+                    try { BroadcastFrame(pack, null, null, true); } catch { }
+                    return;
+                }
+                if (hop >= MeshRouter.MaxHop) return;
+                if (!callMediaRelay.MarkSeen("probe:" + mid)) return;
+                RouteProbe.AppendHop(msg, peerId, SelfLanIp());
+                msg["hop"] = hop + 1;
+                var forward = JsonConvert.SerializeObject(msg);
+                SendToStaticRelays(forward, null, null);
+                try { BroadcastFrame(forward, null, null, true); } catch { }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("RouteProbe", "处理探测失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 收到 routepack：to 是自己时，从正序 path 学到「我 → … → 目标」的完整路径（含 IP）。
+        /// 路径可能经多跳回来，本机不是 path[0] 则帮忙继续往前传。
+        /// </summary>
+        private void HandleRoutePack(Dictionary<string, object> msg, string source)
+        {
+            try
+            {
+                string to = Msg.Str(msg, "to");
+                var path = DhtRouteTable.PathOf(msg);
+                var ips = DhtRouteTable.PathIpsOf(msg);
+                var from = Msg.Str(msg, "from");   // 被探测的目标
+                if (string.Equals(to, peerId, StringComparison.Ordinal))
+                {
+                    // path[0] 应是我；LearnForward 学到到 path 上每个节点（含目标）的正向路径
+                    dhtRoutes.LearnForward(peerId, path, ips, source, null);
+                    try { Emit("route", GetDhtRouteTable()); } catch { }
+                    return;
+                }
+                // 还没回到发起方：继续沿广播转发（pack 里已有完整路径，不再追加）
+                var mid = Msg.Str(msg, "id");
+                if (callMediaRelay.MarkSeen("pack:" + mid))
+                {
+                    var forward = JsonConvert.SerializeObject(msg);
+                    SendToStaticRelays(forward, null, null);
+                    try { BroadcastFrame(forward, null, null, true); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("RouteProbe", "处理回包失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 周期性主动探测：对当前已知的每个对端发一个 probe，收集带 IP 的最优路径。
+        /// 仅当有静态中继或多链路时才跑（单一直连没必要探测）。
+        /// </summary>
+        private void StartRouteProbe(CancellationToken token)
+        {
+            Task.Run(async () =>
+            {
+                try { await Task.Delay(RouteProbe.FirstDelay, token); } catch { return; }
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        bool hasRelay = false;
+                        lock (staticRelays) hasRelay = staticRelays.Count > 0;
+                        if (hasRelay)
+                        {
+                            var targets = new List<string>();
+                            lock (peers)
+                                foreach (var kv in peers)
+                                    if (!string.IsNullOrEmpty(kv.Key) && !string.Equals(kv.Key, peerId)) targets.Add(kv.Key);
+                            foreach (var t in targets)
+                            {
+                                var probe = RouteProbe.BuildProbe(peerId, SelfLanIp(), t,
+                                    new List<string> { peerId }, new List<string> { SelfLanIp() ?? "" });
+                                SendToStaticRelays(probe, null, null);
+                            }
+                            if (targets.Count > 0)
+                                Android.Util.Log.Info("RouteProbe", "发出探测 " + targets.Count + " 个目标");
+                        }
+                    }
+                    catch (Exception ex) { Android.Util.Log.Warn("RouteProbe", "探测周期异常: " + ex.Message); }
+                    try { await Task.Delay(RouteProbe.Interval, token); } catch { break; }
+                }
+            }, token);
+        }
+
+        #endregion
+
         /// <summary>把 peerId 解析为局域网 IP（供语音通话建立 UDP 媒体通道）。</summary>
         internal string ResolvePeerIp(string peerId)
         {
             if (peers.TryGetValue(peerId, out var p))
                 return p.Address;
             return null;
+        }
+
+        /// <summary>本机局域网可达 IPv4（供通话信令显式携带媒体地址）。拿不到返回 null。</summary>
+        internal string SelfLanIp()
+        {
+            try
+            {
+                var ip = DeviceStatus.Ip;
+                if (string.IsNullOrEmpty(ip) || ip == "0.0.0.0" || ip.StartsWith("127.")) return null;
+                return ip;
+            }
+            catch { return null; }
         }
 
         /// <summary>
@@ -2913,6 +3168,8 @@ namespace AhoChatA
             // 载入已保存的中转站（IPv4/IPv6 均可），并启动保活循环自动重连
             LoadStaticRelays();
             StartRelayKeepalive(cts.Token);
+            // 主动路径探测：连了中继才跑，周期性收集到各对端的带 IP 最优路径
+            StartRouteProbe(cts.Token);
 
             // qaul 消息端口（qaul 渠道）：与上面的 Mchat TCP 渠道并行存在。
             // 渠道可以在「通信渠道设置」里单独关闭，关掉后本机不参与 qaul 网络。
@@ -3261,6 +3518,41 @@ namespace AhoChatA
             catch { return 0; }
         }
 
+        /* ===================== E2EE v2：公钥解析 ===================== */
+
+        /// <summary>
+        /// 从设备发现表解析对端 Ed25519 公钥。优先签名公钥（Mchat/bitchat 身份），
+        /// 没有时退回 qaul 公钥。qaul 私聊不走这里——PeerId 自带公钥，更可信。
+        /// </summary>
+        private byte[] E2eePeerEdPublic(string pid)
+        {
+            if (string.IsNullOrEmpty(pid)) return null;
+            Peer p = null;
+            if (peers.TryGetValue(pid, out p) || p2pNodes.TryGetValue(pid, out p))
+            {
+                var hex = p.SignKeyHex;
+                if (string.IsNullOrEmpty(hex)) hex = p.QaulKeyHex;
+                var pub = LocalIdentity.Unhex(hex);
+                if (pub != null && pub.Length == 32) return pub;
+            }
+            foreach (var kv in peers)
+            {
+                var q = kv.Value;
+                if (q == null || !string.Equals(q.BitchatId, pid, StringComparison.Ordinal)) continue;
+                var hex = q.SignKeyHex;
+                if (string.IsNullOrEmpty(hex)) hex = q.QaulKeyHex;
+                var pub = LocalIdentity.Unhex(hex);
+                if (pub != null && pub.Length == 32) return pub;
+            }
+            return null;
+        }
+
+        /// <summary>界面调用：E2EE v2 本地自检（双方一致 / 篡改拒绝 / 重放拒绝）。</summary>
+        public string E2eeSelfTest()
+        {
+            return E2eeV2.SelfTest();
+        }
+
         #region Mchat 独有加密层（LC1）：口令派生 + 密钥交换 + 逐条棘轮
 
         private const string ChannelKeysPref = "lc1ChannelKeys";
@@ -3447,13 +3739,23 @@ namespace AhoChatA
         public object GetChannelCrypto(string conv)
         {
             conv = string.IsNullOrEmpty(conv) ? activeConv : conv;
+            var dm = Convs.IsDm(conv);
+            var e2Ready = dm && e2ee != null && e2ee.IsReady(conv);
+            var e2Status = dm && e2ee != null ? e2ee.StatusText(conv) : "私聊专用";
+            var e2Fingerprint = dm && e2ee != null ? e2ee.Fingerprint(conv) : "";
             return new
             {
                 conv,
                 enabled = lc1.Has(conv),
                 handshaked = lc1.IsHandshaked(conv),
                 status = lc1.StatusText(conv),
-                safety = lc1.SafetyNumber(conv)
+                safety = lc1.SafetyNumber(conv),
+                e2ee = new
+                {
+                    enabled = e2Ready,
+                    status = e2Status,
+                    fingerprint = e2Fingerprint
+                }
             };
         }
 
@@ -3707,23 +4009,12 @@ namespace AhoChatA
             return JsonConvert.SerializeObject(m);
         }
 
-        /// <summary>
-        /// 出站加密：把正文/昵称/类型打成一个 JSON，用 LC1 加密后返回可上信道的字符串。
-        /// 频道没设密码时原样返回明文（不加密）。
-        /// </summary>
-        private string SealOutgoing(string conv, Dictionary<string, object> msg)
+        /// <summary>正文/昵称/类型统一载荷：E2EE v2 与 LC1 共用，避免两条路径字段不一致。</summary>
+        private static Dictionary<string, object> ChatPayloadOf(Dictionary<string, object> msg)
         {
-            var plain = Msg.Str(msg, "text") ?? "";
-            if (string.IsNullOrEmpty(conv)) return plain;
-
-            // qaul 私聊：LC1 的密钥与 AAD 都绑定 conv，而 qaul DM 的存储会话键两端不同，
-            // 必须改用对称加密标签，否则两端密钥/AAD 对不上 → 永久「无法解密」。
-            var cryptoConv = QaulDmCryptoConvOf(conv);
-            if (!lc1.Has(cryptoConv)) return plain;
-
             var payload = new Dictionary<string, object>
             {
-                ["t"] = plain,
+                ["t"] = Msg.Str(msg, "text") ?? "",
                 ["n"] = Msg.Str(msg, "fromName") ?? "",
                 ["k"] = Msg.Str(msg, "kind") ?? Msg.TextKind
             };
@@ -3731,9 +4022,47 @@ namespace AhoChatA
             if (!string.IsNullOrEmpty(url)) payload["u"] = url;
             var name = Msg.Str(msg, "name");
             if (!string.IsNullOrEmpty(name)) payload["f"] = name;
+            return payload;
+        }
 
-            var sealedText = lc1.Seal(cryptoConv, JsonConvert.SerializeObject(payload));
+        /// <summary>
+        /// 出站加密（兼容路径）：私聊优先 E2EE v2；拿不到对方公钥时退回 LC1/明文，
+        /// 不让设备发现、定位等控制帧因为加密层暂时不可用而互相失联。
+        /// 用户聊天正文走 SealOutgoingStrict，绝不退回明文。
+        /// </summary>
+        private string SealOutgoing(string conv, Dictionary<string, object> msg)
+        {
+            var plain = Msg.Str(msg, "text") ?? "";
+            if (string.IsNullOrEmpty(conv)) return plain;
+
+            if (Convs.IsDm(conv) && e2ee != null)
+            {
+                var peer = Convs.DmPeer(conv, peerId);
+                var e2 = e2ee.Seal(conv, peer, Msg.Str(msg, "id"),
+                    JsonConvert.SerializeObject(ChatPayloadOf(msg)));
+                if (e2 != null) return e2;
+            }
+
+            // qaul 私聊：LC1 的密钥与 AAD 都绑定 conv，而 qaul DM 的存储会话键两端不同，
+            // 必须改用对称加密标签，否则两端密钥/AAD 对不上 → 永久「无法解密」。
+            var cryptoConv = QaulDmCryptoConvOf(conv);
+            if (!lc1.Has(cryptoConv)) return plain;
+            var sealedText = lc1.Seal(cryptoConv, JsonConvert.SerializeObject(ChatPayloadOf(msg)));
             return sealedText ?? plain;
+        }
+
+        /// <summary>用户聊天正文的严格出站加密：私聊 E2EE v2 不可用时返回 null，阻止明文出站。</summary>
+        private string SealOutgoingStrict(string conv, Dictionary<string, object> msg)
+        {
+            if (string.IsNullOrEmpty(conv)) return null;
+            if (Convs.IsDm(conv))
+            {
+                if (e2ee == null) return null;
+                var peer = Convs.DmPeer(conv, peerId);
+                return e2ee.Seal(conv, peer, Msg.Str(msg, "id"),
+                    JsonConvert.SerializeObject(ChatPayloadOf(msg)));
+            }
+            return SealOutgoing(conv, msg);
         }
 
         /// <summary>把消息字典复制一份、把正文换成已加密的线上文本（本地存储仍留明文）。</summary>
@@ -3895,6 +4224,23 @@ namespace AhoChatA
             return list;
         }
 
+        /// <summary>把 E2EE/LC1 的 JSON 载荷还原到消息字典（昵称、类型、链接、文件名）。</summary>
+        private static void ApplyChatPayload(Dictionary<string, object> msg, string json)
+        {
+            try
+            {
+                var p = JsonConvert.DeserializeObject<Dictionary<string, object>>(json);
+                if (p == null) return;
+                object v;
+                if (p.TryGetValue("t", out v)) msg["text"] = v == null ? "" : v.ToString();
+                if (p.TryGetValue("n", out v)) msg["fromName"] = v == null ? "" : v.ToString();
+                if (p.TryGetValue("k", out v)) msg["kind"] = v == null ? Msg.TextKind : v.ToString();
+                if (p.TryGetValue("u", out v)) msg["url"] = v == null ? "" : v.ToString();
+                if (p.TryGetValue("f", out v)) msg["name"] = v == null ? "" : v.ToString();
+            }
+            catch { }
+        }
+
         /// <summary>
         /// 入站解密：把密文正文还原成明文，并把昵称/类型放回消息字典。
         /// 返回 true 表示这是中间层的控制/发现帧（已在内部消化，调用方不应再当聊天消息处理）。
@@ -3909,9 +4255,40 @@ namespace AhoChatA
             // 换过指纹时，历史密文是用**旧身份**的标签加密的。候选标签 = 当前 + 历代。
             var convCandidates = Convs.IsQaulDm(conv) ? QaulDmCryptoConvCandidates(conv) : null;
 
+            // 1) E2EE v2 私聊帧：逐消息 X25519 + Ed25519 签名，优先级高于旧 LC1。
+            if (E2eeV2.IsSealed(text))
+            {
+                if (!Convs.IsDm(conv) || e2ee == null)
+                {
+                    msg["enc"] = "locked";
+                    msg["encError"] = "E2EE 帧出现在非私聊会话";
+                    msg["text"] = L10n.T("[无法解密] E2EE 帧出现在非私聊会话");
+                    return false;
+                }
+                string e2Json, e2Error;
+                var er = e2ee.Open(conv, text, out e2Json, out e2Error);
+                if (er == 1)
+                {
+                    ApplyChatPayload(msg, e2Json);
+                    msg["enc"] = "e2ee";
+                    return false;
+                }
+                msg["enc"] = "locked";
+                msg["encError"] = e2Error ?? "E2EE 解密失败";
+                msg["text"] = L10n.T("[无法解密] ") + (e2Error ?? L10n.T("E2EE 解密失败"));
+                return false;
+            }
+
             if (!MchatSeal.IsSealed(text))
             {
-                // 加密频道里收到明文：显式标记，提醒用户这条没走加密
+                // 受口令保护的频道拒收明文：中间人无法撬开密文，但可以把消息换成明文，
+                // 若界面照常显示，用户会误以为这条也经过了加密。
+                if (!Convs.IsDm(conv) && lc1.Has(cryptoConv))
+                {
+                    msg["enc"] = "plainBlocked";
+                    return true;
+                }
+                // 私聊/未加密频道里的明文只标记，保持与老客户端互通。
                 if (lc1.Has(cryptoConv)) msg["enc"] = "plain";
                 return false;
             }
@@ -3967,21 +4344,7 @@ namespace AhoChatA
                 return false;
             }
 
-            try
-            {
-                var p = JsonConvert.DeserializeObject<Dictionary<string, object>>(json);
-                if (p != null)
-                {
-                    object v;
-                    if (p.TryGetValue("t", out v)) msg["text"] = v == null ? "" : v.ToString();
-                    if (p.TryGetValue("n", out v)) msg["fromName"] = v == null ? "" : v.ToString();
-                    if (p.TryGetValue("k", out v)) msg["kind"] = v == null ? Msg.TextKind : v.ToString();
-                    if (p.TryGetValue("u", out v)) msg["url"] = v == null ? "" : v.ToString();
-                    if (p.TryGetValue("f", out v)) msg["name"] = v == null ? "" : v.ToString();
-                }
-            }
-            catch { }
-
+            ApplyChatPayload(msg, json);
             msg["enc"] = "lc1";
             return false;
         }
@@ -4151,13 +4514,15 @@ namespace AhoChatA
         {
             var m = Msg.New(conv, peerId, displayName, "text", text);
             m["src"] = "bitchat-out";
+
+            // 正文先端到端加密；私聊未就绪时不落「已发送」的假状态。
+            var wire = SealOutgoingStrict(conv, m);
+            if (wire == null) return null;
+
             _dedupEngine.MarkSeen(Msg.Str(m, "id"));
             store.Add(m, true);
             AppendHistory(m);
             Emit("message", m);
-
-            // LC1：蓝牙上传输的内容先加密
-            var wire = SealOutgoing(conv, m);
 
             if (bitchat != null && bitchat.Running)
             {
@@ -4227,8 +4592,13 @@ namespace AhoChatA
         {
             if (msg == null) return;
             var conv = Msg.Conv(msg);
-            // LC1：局域网这条链路同样是「只用渠道」，正文先加密再出门
-            var wire = SealOutgoing(conv, msg);
+            // 正文先端到端加密再出门；私聊拿不到对方公钥时直接拦下，绝不退化成明文。
+            var wire = SealOutgoingStrict(conv, msg);
+            if (wire == null)
+            {
+                Android.Util.Log.Warn("E2EE", "出站被拦截（未建立端到端加密）conv=" + conv);
+                return;
+            }
             var wireMsg = WireCopy(msg, wire);
 
             // 与频道发送共用同一个出站队列：qaul 为主，开了「局域网直连」就再加一条。
@@ -4257,7 +4627,9 @@ namespace AhoChatA
         {
             if (msg == null) return;
             var conv = Msg.Conv(msg);
-            SendQaulRaw(conv, SealOutgoing(conv, msg), msg);
+            var wire = SealOutgoingStrict(conv, msg);
+            if (wire == null) return;
+            SendQaulRaw(conv, wire, msg);
         }
 
         /// <summary>底层投递：正文原样上信道（调用方自行保证已加密或是控制帧）。返回是否真的发出去了。</summary>
@@ -4490,9 +4862,12 @@ namespace AhoChatA
             catch { }
             if (Msg.Str(msg, "from") == peerId) return;   // 自己发出的帧回环
 
-            // 跳数硬上限：超过 MaxHop 的帧直接丢弃（不落库、不进会话、不转发），
-            // 从根上掐断环路与放大。hop == MaxHop 的帧仍允许本地处理，但不会再被转发。
-            if (mesh.HopOf(msg) > MeshRouter.MaxHop)
+            // 跳数硬上限（2026-12-06 规则）：超过 MaxHop(=10) 的帧，
+            // 若目标不是自己 → 丢弃（不落库、不进会话、不转发），从根上掐断环路与放大；
+            // 若目标正是自己（私聊自己是接收方 / 频道帧 to 指向本机）→ 仍照常投递，
+            // 因为这是别人历经多跳专门发给我的消息，不能因为跳多就吞掉。
+            // hop == MaxHop 的帧允许本地处理，但不会再被转发（CanRelay 判定）。
+            if (mesh.HopOf(msg) > MeshRouter.MaxHop && !IsAddressedToSelf(msg, Msg.Conv(msg)))
             {
                 mesh.NoteRx(source, 0);
                 mesh.NoteDrop(source, L10n.T("超过 ") + MeshRouter.MaxHop + L10n.T(" 跳，丢弃"));
@@ -4502,6 +4877,16 @@ namespace AhoChatA
             // 渠道健康度：每条链路收了多少、其中多少是中继来的（给设置页展示，也便于排障）
             mesh.NoteRx(source, 0);
             if (mesh.HopOf(msg) > 0) mesh.NoteRelayIn(source);
+
+            // DHT 源路由：从这条帧的 path 轨迹学习「怎么回到发件人 / 各经手节点」。
+            // 放在去重之前——中转站（非会话参与方）也能学，且学习幂等，多链路副本无害。
+            // 只学别人发的帧；自己回环的帧 path 里全是别人，学会污染路由表。
+            if (Msg.Str(msg, "from") != peerId)
+            {
+                try { dhtRoutes.Learn(peerId, Msg.Str(msg, "from"), DhtRouteTable.PathOf(msg), source,
+                                      DhtRouteTable.PathIpsOf(msg), Msg.Str(msg, "fromIp"), null); }
+                catch (Exception ex) { Android.Util.Log.Warn("Dht", "学习路由失败: " + ex.Message); }
+            }
 
             var kind = Msg.Kind(msg);
             var conv = Msg.Conv(msg);
@@ -5099,6 +5484,8 @@ namespace AhoChatA
 
                 // 局域网身份跟着签名密钥走：换指纹后旧 id 立刻失效
                 if (!string.IsNullOrEmpty(id.MchatId)) peerId = id.MchatId;
+                // E2EE 的签名/静态密钥也跟着身份走，否则换指纹后旧密钥继续对外使用。
+                if (e2ee != null) e2ee.SetIdentity(id, peerId);
 
                 Android.Util.Log.Info("Identity",
                     $"身份更新：Mchat={peerId} qaul={id.QaulPeerId} bitchat={id.BitchatPeerId}");
@@ -5650,8 +6037,10 @@ namespace AhoChatA
                 return new { ok = false, queued = false, error = L10n.T("对方尚未私聊本机，不能主动发起 qaul 私聊") };
 
             var conv = OpenQaulDm(peerB58);
-            // LC1：qaul 私钥只保证"来源可信"，内容机密性由本层负责
-            var wire = SealOutgoing(conv, Msg.New(conv, peerId, displayName, "text", text));
+            // 私聊正文必须走 E2EE v2；拿不到对方公钥时宁可不发，也不退化成明文。
+            var wire = SealOutgoingStrict(conv, Msg.New(conv, peerId, displayName, "text", text));
+            if (wire == null)
+                return new { ok = false, queued = false, error = L10n.T("端到端加密尚未就绪") };
             byte[] dmMid;
             var sent = qnode.Messaging.SendDm(peerB58, wire, out dmMid);
             var queued = !sent && qnode.Messaging.PendingDmCountOf(peerB58) > 0;
@@ -6379,6 +6768,26 @@ namespace AhoChatA
             try
             {
                 if (links == null || links.Count == 0 || wireMsg == null) return;
+
+                // DHT 源路由元数据：只给「原创消息」补，中继消息的 path/to 已在转发处追加。
+                //   · path 起点 = 本机 id，之后每个转发者依次追加，接收端据此学回程最短路径；
+                //   · to = 私聊目标 id（频道广播没有单一目标，留空，靠 path 广播学习即可）。
+                // 这些是外层明文元数据，不进正文密文，中间节点可读可续写。
+                if (!relay)
+                {
+                    try
+                    {
+                        if (DhtRouteTable.PathOf(wireMsg).Count == 0)
+                            wireMsg["path"] = new List<string> { peerId };
+                        if (Convs.IsDm(conv ?? "") && string.IsNullOrEmpty(DhtRouteTable.ToOf(wireMsg)))
+                        {
+                            var target = Convs.DmPeer(conv, peerId);
+                            if (!string.IsNullOrEmpty(target)) wireMsg["to"] = target;
+                        }
+                    }
+                    catch (Exception ex) { Android.Util.Log.Warn("Dht", "补路由元数据失败: " + ex.Message); }
+                }
+
                 var item = new MeshOutItem
                 {
                     Id = Msg.Str(wireMsg, "id") ?? Guid.NewGuid().ToString("N"),
@@ -6505,6 +6914,27 @@ namespace AhoChatA
         private static bool IsMeshConv(string conv)
         {
             return string.Equals(conv ?? "", Convs.Chan(ChannelRegistry.DefaultChannelName), StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 这条消息是不是「专门发给本机」的（用于超过 10 跳时的取舍：
+        /// 发给自己的仍投递，否则丢弃）。
+        ///   · 私聊：本机是对话一方即算；
+        ///   · 频道：外层 to 字段精确指向本机才算（广播帧没有 to，超限就丢，防风暴）。
+        /// </summary>
+        private bool IsAddressedToSelf(Dictionary<string, object> msg, string conv)
+        {
+            if (msg == null) return false;
+            try
+            {
+                if (Convs.IsDm(conv ?? ""))
+                    return Convs.IsDmParticipant(conv, peerId);
+
+                var to = DhtRouteTable.ToOf(msg);
+                return !string.IsNullOrEmpty(to)
+                    && string.Equals(to, peerId, StringComparison.Ordinal);
+            }
+            catch { return false; }
         }
 
         /// <summary>
@@ -6665,9 +7095,22 @@ namespace AhoChatA
                     if (links[i] != arrivedBy) targets.Add(links[i]);
                 if (targets.Count == 0) return;
 
-                // 线上副本：hop 只写给别的设备看，本地那条消息保持原样
+                // DHT 优选：定向消息（to 指向某用户）若路由表命中下一跳，
+                // 就只投下一跳所在链路，减少跳数与副本；广播帧/未命中维持全链路泛洪兜底。
+                var to = DhtRouteTable.ToOf(msg);
+                if (!string.IsNullOrEmpty(to))
+                {
+                    var best = dhtRoutes.Best(to);
+                    if (best != null && !string.IsNullOrEmpty(best.ViaLink) && targets.Contains(best.ViaLink))
+                        targets = new List<string> { best.ViaLink };
+                }
+
+                // 线上副本：hop 只写给别的设备看，本地那条消息保持原样。
+                // path 追加本机 id —— 每个转发者都留痕，接收端据此学回程最短路径。
                 var relayMsg = new Dictionary<string, object>(msg);
                 relayMsg["hop"] = mesh.NextHop(msg);
+                relayMsg["path"] = DhtRouteTable.AppendPath(DhtRouteTable.PathOf(msg), peerId);
+                // 转发时把 to / from 保留在外层（本来就是明文元数据），下一跳据此继续优选。
                 // 中转出去必须重新加密：进来的帧已被 UnsealIncoming 还原成明文，
                 // 把明文发到广播性质的蓝牙上等于把「加密频道」变回明文频道。
                 string wire;
@@ -6702,9 +7145,11 @@ namespace AhoChatA
                 if (!mesh.AllowRelay(Msg.Str(msg, "from")))
                 { mesh.NoteDrop(arrivedBy, L10n.T("私聊中继预算超限")); return; }
 
-                // 线上副本：hop+1，正文密文原样带走（不重新 SealOutgoing）
+                // 线上副本：hop+1，正文密文原样带走（不重新 SealOutgoing）。
+                // path 追加本机 id，让接收端学到经我这一段回程路径。
                 var relayMsg = new Dictionary<string, object>(msg);
                 relayMsg["hop"] = mesh.NextHop(msg);
+                relayMsg["path"] = DhtRouteTable.AppendPath(DhtRouteTable.PathOf(msg), peerId);
                 string payload = JsonConvert.SerializeObject(relayMsg);
 
                 // 只投给静态中转站，不广播给局域网所有 peer：
@@ -6964,6 +7409,40 @@ namespace AhoChatA
             catch { return new { enabled = false, groupFormed = false, deviceCount = 0 }; }
         }
 
+        /// <summary>把一条路由格式化成「短ID(IP) → 短ID(IP) → …」，供统计/顶栏/通话中展示。</summary>
+        private static string FormatRoutePath(DhtRoute r)
+        {
+            if (r == null || r.Path == null || r.Path.Count == 0) return L10n.T("直连");
+            var parts = new List<string>();
+            for (int i = 0; i < r.Path.Count; i++)
+            {
+                var id = r.Path[i] ?? "";
+                var shortId = id.Length > 8 ? id.Substring(0, 8) : id;
+                var ip = i < r.PathIps.Count ? r.PathIps[i] : "";
+                parts.Add(string.IsNullOrEmpty(ip) ? shortId : shortId + "(" + ip + ")");
+            }
+            return string.Join(" → ", parts);
+        }
+
+        /// <summary>
+        /// 与某用户聊天的路径可读文本：给顶栏/通话中显示。
+        /// 命中路由 → "经 N 跳：A(1.2.3.4) → B(...) → 目标"；直连 → "直连"；未知 → 提示探测中。
+        /// </summary>
+        public string GetChatRoute(string targetId)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(targetId)) return "";
+                var r = dhtRoutes.Best(targetId);
+                if (r == null || r.Path == null || r.Path.Count == 0)
+                    return L10n.T("直达/同网段 · 未发现多跳路径");
+                var via = r.Hops > 1 ? L10n.T("经 ") + r.Hops + L10n.T(" 跳") : L10n.T("直连邻居");
+                var relay = string.IsNullOrEmpty(r.Relay) ? "" : " " + L10n.T("经中继 ") + r.Relay;
+                return via + "：" + FormatRoutePath(r) + relay;
+            }
+            catch { return ""; }
+        }
+
         /// <summary>
         /// Mesh 链路统计的可读文本（各链路 收/发/中继入出/丢弃/熔断/最近错误 + 跳数上限）。
         /// 用于「Mesh 统计」弹窗，多机联调时一眼看出风暴有没有被压住、跳数有没有封顶。
@@ -6974,7 +7453,32 @@ namespace AhoChatA
             {
                 var sb = new System.Text.StringBuilder();
                 sb.Append(L10n.T("消息跳数上限：")).Append(MeshRouter.MaxHop).Append(L10n.T(" 跳\n"));
-                sb.Append(L10n.T("规则：每中继一次 hop+1，到上限不再转发；超过上限的帧入站直接丢弃。\n\n"));
+                sb.Append(L10n.T("规则：每中继一次 hop+1；超过上限且非发给本机的帧入站丢弃。\n\n"));
+
+                // DHT 源路由表快照：到各 id 的最短跳数 + 经手路径（内存态，退出清空）
+                sb.Append(L10n.T("=== DHT 路由表（内存 · 退出清空）===\n"));
+                sb.Append(L10n.T("节点 ")).Append(dhtRoutes.Count)
+                  .Append(L10n.T(" / 上限 ")).Append(DhtRouteTable.MaxNodes)
+                  .Append(L10n.T(" / 学到 ")).Append(dhtRoutes.Learned)
+                  .Append(L10n.T(" / 命中 ")).Append(dhtRoutes.Hits)
+                  .Append(L10n.T(" / 淘汰 ")).Append(dhtRoutes.Evicted + dhtRoutes.Expired)
+                  .Append("\n");
+                var dsnap = dhtRoutes.Snapshot();
+                if (dsnap != null && dsnap.Count > 0)
+                {
+                    foreach (var r in dsnap.Take(12))
+                    {
+                        var shortId = r.Target.Length > 8 ? r.Target.Substring(0, 8) : r.Target;
+                        sb.Append("→ ").Append(shortId).Append("  ").Append(r.Hops).Append(L10n.T(" 跳  经 "));
+                        sb.Append(FormatRoutePath(r));
+                        if (!string.IsNullOrEmpty(r.ViaLink)) sb.Append(" [").Append(r.ViaLink).Append("]");
+                        if (!string.IsNullOrEmpty(r.Relay)) sb.Append(" ").Append(L10n.T("经中继 ")).Append(r.Relay);
+                        sb.Append("\n");
+                    }
+                    if (dsnap.Count > 12) sb.Append(L10n.T("… 其余 ")).Append(dsnap.Count - 12).Append(L10n.T(" 条省略\n"));
+                }
+                else sb.Append(L10n.T("（尚未学到路由，收发消息后自动填充）\n"));
+                sb.Append("\n");
 
                 var snap = mesh.Snapshot();
                 if (snap == null || snap.Count == 0)
@@ -7003,6 +7507,78 @@ namespace AhoChatA
             {
                 return L10n.T("统计读取失败: ") + ex.Message;
             }
+        }
+
+        /// <summary>
+        /// DHT 路由查询：给某个用户 id 发消息要走几跳、依次经谁转发。
+        /// 供网页端/脚本调用（"识别当前网络中给某用户发消息经过多少跳、经谁转发"）。
+        /// 未学到路由时 hops=-1、found=false。
+        /// </summary>
+        public Dictionary<string, object> GetDhtRouteInfo(string targetId)
+        {
+            var d = new Dictionary<string, object>
+            {
+                ["target"] = targetId ?? "",
+                ["found"] = false,
+                ["hops"] = -1,
+                ["nextHop"] = "",
+                ["viaLink"] = "",
+                ["relay"] = "",
+                ["path"] = new string[0],
+                ["pathIps"] = new string[0],
+                ["text"] = ""
+            };
+            try
+            {
+                var r = dhtRoutes.Best(targetId);
+                if (r != null)
+                {
+                    d["found"] = true;
+                    d["hops"] = r.Hops;
+                    d["nextHop"] = r.NextHop ?? "";
+                    d["viaLink"] = r.ViaLink ?? "";
+                    d["relay"] = r.Relay ?? "";
+                    d["path"] = r.Path.ToArray();
+                    d["pathIps"] = r.PathIps.ToArray();
+                    d["text"] = GetChatRoute(targetId);
+                }
+            }
+            catch { }
+            return d;
+        }
+
+        /// <summary>DHT 路由表完整快照（含统计），给调试页/脚本展示当前学到的网络结构。</summary>
+        public Dictionary<string, object> GetDhtRouteTable()
+        {
+            var list = new List<Dictionary<string, object>>();
+            try
+            {
+                foreach (var r in dhtRoutes.Snapshot())
+                    list.Add(new Dictionary<string, object>
+                    {
+                        ["target"] = r.Target,
+                        ["hops"] = r.Hops,
+                        ["nextHop"] = r.NextHop ?? "",
+                        ["viaLink"] = r.ViaLink ?? "",
+                        ["relay"] = r.Relay ?? "",
+                        ["path"] = r.Path.ToArray(),
+                        ["pathIps"] = r.PathIps.ToArray(),
+                        ["text"] = FormatRoutePath(r)
+                    });
+            }
+            catch { }
+            return new Dictionary<string, object>
+            {
+                ["maxNodes"] = DhtRouteTable.MaxNodes,
+                ["ttlMs"] = DhtRouteTable.EntryTtlMs,
+                ["count"] = dhtRoutes.Count,
+                ["learned"] = dhtRoutes.Learned,
+                ["hits"] = dhtRoutes.Hits,
+                ["misses"] = dhtRoutes.Misses,
+                ["evicted"] = dhtRoutes.Evicted,
+                ["expired"] = dhtRoutes.Expired,
+                ["routes"] = list
+            };
         }
 
         /// <summary>
@@ -7275,7 +7851,9 @@ namespace AhoChatA
                 // 都能看到明文；因此这里再包一层本程序独有的加密。
                 // 先装载对称派生密钥，否则两端会话键不同会永远「未设置密码」。
                 EnsureQaulDmKey(peer);
-                var wire = SealOutgoing(conv, Msg.New(conv, peerId, displayName, kind, text));
+                var dmMsg = Msg.New(conv, peerId, displayName, kind, text);
+                var wire = SealOutgoingStrict(conv, dmMsg);
+                if (wire == null) return null;
 
                 byte[] dmMid;
                 var sent = qnode.Messaging.SendDm(peer, wire, out dmMid);
@@ -7677,6 +8255,18 @@ namespace AhoChatA
             return null;
         }
 
+        /// <summary>媒体地址合法性：IPv4/IPv6 字面量、非回环、非 0.0.0.0，杜绝无效地址进媒体通道。</summary>
+        private static bool IsUsableMediaIp(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return false;
+            System.Net.IPAddress parsed;
+            if (!System.Net.IPAddress.TryParse(ip, out parsed)) return false;
+            if (System.Net.IPAddress.IsLoopback(parsed)) return false;
+            if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                && parsed.Equals(System.Net.IPAddress.Any)) return false;
+            return true;
+        }
+
         /// <summary>把通话信令交给原生通话模块，同时透传给前端做界面提示。</summary>
         private void HandleCallSignal(Dictionary<string, object> msg, string fromAddress)
         {
@@ -7685,7 +8275,11 @@ namespace AhoChatA
             var sigFromName = Msg.Str(msg, "fromName", sigFrom);
             var sigTo = Msg.Str(msg, "to");
             var sigMode = Msg.Str(msg, "mode");
-            if (voiceCall.HandleSignal(sigType, sigFrom, sigFromName, sigTo, fromAddress, sigMode))
+            // 媒体地址优选顺序：主叫在信令里显式携带的 mediaIp（经 qaul 认证不可篡改）
+            // > TCP/qaul 帧的真实来源地址 > 邻居表猜测。避免对方邻居表查不到就通话失败。
+            string mediaIp = Msg.Str(msg, "mediaIp");
+            if (!IsUsableMediaIp(mediaIp)) mediaIp = fromAddress;
+            if (voiceCall.HandleSignal(sigType, sigFrom, sigFromName, sigTo, mediaIp, sigMode))
                 Emit("callsignal", msg);
         }
 
@@ -7921,6 +8515,25 @@ namespace AhoChatA
                             }
                         }
                     }
+                    return;
+                }
+
+                // ===== 音视频媒体帧 / 主动路径探测：三类新帧在此分流，不进聊天去重与落库 =====
+                var frameKind = Msg.Str(msg, "t", "");
+                var frameLink = linkOverride ?? fromAddress;
+                if (frameKind == CallMediaRelay.Kind)
+                {
+                    HandleCallMediaFrame(msg, frameLink);
+                    return;
+                }
+                if (frameKind == RouteProbe.KindProbe)
+                {
+                    HandleRouteProbe(msg, frameLink);
+                    return;
+                }
+                if (frameKind == RouteProbe.KindPack)
+                {
+                    HandleRoutePack(msg, frameLink);
                     return;
                 }
 
@@ -9019,6 +9632,9 @@ namespace AhoChatA
                     qp = qaul != null ? qaul.Port : 0,
                     bc = Identity != null ? Identity.BitchatPeerId : null,
                     qk = Identity != null ? Identity.QaulKeyHex.Substring(0, 16) : null,
+                    // 完整公钥供 E2EE v2 使用（短指纹不够推导 X25519 静态密钥）。
+                    qh = Identity != null ? Identity.QaulKeyHex : null,
+                    sh = Identity != null ? LocalIdentity.Hex(Identity.SignPublic) : null,
                     // 本机开放被控时把端口与设备码一起通告：电脑端据此把手机列为「可远控」。
                     // 未开启时 rd=0 / dc="" ，对端会直接忽略（与 desk 的解析约定一致）。
                     rd = RdHostServer.AdvertisedPort,
@@ -9139,6 +9755,8 @@ namespace AhoChatA
                 // 对端的两套身份指纹（新版才有）
                 var bc = obj.TryGetValue("bc", out var bcv) ? bcv?.ToString() : null;
                 var qk = obj.TryGetValue("qk", out var qkv) ? qkv?.ToString() : null;
+                var qh = obj.TryGetValue("qh", out var qhv) ? qhv?.ToString() : null;
+                var sh = obj.TryGetValue("sh", out var shv) ? shv?.ToString() : null;
 
                 // 对端的远控端口（desk Windows 端通告；0 或缺失表示不可远控）
                 int rport = 0;
@@ -9183,6 +9801,8 @@ namespace AhoChatA
                                 qp = qaul != null ? qaul.Port : 0,
                                 bc = Identity != null ? Identity.BitchatPeerId : null,
                                 qk = Identity != null ? Identity.QaulKeyHex.Substring(0, 16) : null,
+                                qh = Identity != null ? Identity.QaulKeyHex : null,
+                                sh = Identity != null ? LocalIdentity.Hex(Identity.SignPublic) : null,
                                 rd = RdHostServer.AdvertisedPort,
                                 dc = RdHostServer.AdvertisedCode
                             }));
@@ -9223,6 +9843,8 @@ namespace AhoChatA
                     QaulPort = qport,
                     BitchatId = bc,
                     QaulKeyShort = qk,
+                    QaulKeyHex = qh,
+                    SignKeyHex = sh,
                     RemotePort = rport,
                     DeviceCode = dcode,
                     WebRemote = wrem,
@@ -10528,6 +11150,10 @@ namespace AhoChatA
             catch { }
             try { channels?.ClearForExit(); } catch { }
             try { LanPeerGate.Clear(); } catch { }
+            // DHT 路由表：纯内存态，退出即清空（下次启动从零开始学习当前网络结构）
+            try { dhtRoutes.Clear(); } catch { }
+            // 媒体帧去重环：退出清空
+            try { callMediaRelay.Clear(); } catch { }
 
             // 关键：清掉静态引用。否则 App 退出后 Current 仍指向一个**已停止**的桥，
             // 后台来短信时 SmsForwarder 会以为桥可用，把消息发进一个死掉的传输层（静默丢失）。
@@ -10570,6 +11196,10 @@ namespace AhoChatA
             public string BitchatId;
             /// <summary>对端 qaul 公钥前 16 hex（用于核对身份）。</summary>
             public string QaulKeyShort;
+            /// <summary>对端 qaul Ed25519 公钥全文（E2EE v2 用）。</summary>
+            public string QaulKeyHex;
+            /// <summary>对端 bitchat 签名公钥全文（E2EE v2 用）。</summary>
+            public string SignKeyHex;
             /// <summary>
             /// 对端的远控端口（0 = 不可远控）。
             /// desk（Windows 远程桌面）在 hello 里带 rd 字段通告自己的远控端口，

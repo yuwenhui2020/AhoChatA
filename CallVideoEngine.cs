@@ -118,6 +118,9 @@ namespace AhoChatA
         private UdpClient _udp;
         private IPEndPoint _ep;
         private volatile VideoSeal _seal;   // 由 VoiceCallManager 注入已认证会话密钥
+        /// <summary>中继兜底发送器（非直达时经中继/多跳送同一密文分片）。</summary>
+        internal Action<string, byte[]> RelaySender;
+        internal string PeerIdForRelay;
 
         /// <summary>注入视频加密密钥；未注入前不会发出任何视频包。</summary>
         public void SetKey(byte[] key) { _seal = key == null ? null : new VideoSeal(key); }
@@ -443,7 +446,14 @@ namespace AhoChatA
                     if (seal == null) continue;   // 无认证密钥绝不发明文视频帧
                     var wire = seal.Seal(pkt);
                     if (wire == null) continue;
+                    // 直连优先：UDP 能发就发
                     udp.Send(wire, wire.Length, _ep);
+                    // 中继兜底：连了中继再经路径发同一密文分片，接收端按帧号/分片号去重
+                    var rs = RelaySender;
+                    if (rs != null && !string.IsNullOrEmpty(PeerIdForRelay))
+                    {
+                        try { rs(PeerIdForRelay, wire); } catch { }
+                    }
                 }
             }
             catch { }
@@ -722,15 +732,29 @@ namespace AhoChatA
                 try { data = _udp.Receive(ref ep); }
                 catch { break; }
                 if (data == null) continue;
+                ProcessWire(data);
+            }
+        }
 
+        /// <summary>
+        /// 处理一个已收到的视频密文分片（UDP 直连与中继兜底共用同一条解密/组帧链路）。
+        /// 中继来的分片可能与 UDP 重复，靠帧号 fid + 分片号 idx 判重，重复片直接忽略。
+        /// </summary>
+        internal void FeedWire(byte[] data)
+        {
+            if (_alive) ProcessWire(data);
+        }
+
+        private void ProcessWire(byte[] data)
+        {
                 // 先解密（无认证密钥或认证失败一律丢弃，绝不喂给解码器）
                 var seal = _seal;
-                if (seal == null) continue;
+                if (seal == null) return;
                 var plain = seal.Open(data);
-                if (plain == null) continue;
+                if (plain == null) return;
 
                 uint fid; int idx, total; bool key; int off, len;
-                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len)) continue;
+                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len)) return;
 
                 lock (_lock)
                 {
@@ -770,12 +794,17 @@ namespace AhoChatA
                         _frames[fid] = f;
                         _expectedParts += total;
                     }
-                    if (idx >= f.Parts.Length) continue;
+                    if (idx >= f.Parts.Length) return;
 
                     if (f.Parts[idx] == null)
                     {
+                        // 致命 bug 修复：必须从解密后的 plain 拷负载，不能用密文 data。
+                        // 原实现用 Array.Copy(data, off, ...) —— data 是「12字节nonce+密文」，
+                        // off=HeaderSize=12 落在密文载体上，组出来的整帧全是密文字节，
+                        // 解码器拿到后必然花屏/黑屏（换了加密库后才暴露，明文时代看不出来）。
+                        // plain 的结构是 [LC 头12字节][payload]，off/len 正是相对它解析出来的。
                         var part = new byte[len];
-                        Array.Copy(data, off, part, 0, len);
+                        Array.Copy(plain, off, part, 0, len);
                         f.Parts[idx] = part;
                         f.Got++;
                         _receivedParts++;
@@ -821,7 +850,6 @@ namespace AhoChatA
                     _lostFrames = 0;
                     try { OnNeedKeyFrame?.Invoke(); } catch { }
                 }
-            }
         }
 
         /// <summary>每秒评估一次丢包率，超阈值就通知对端降码率（自适应码率反馈）。</summary>

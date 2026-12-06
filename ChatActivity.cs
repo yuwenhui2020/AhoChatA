@@ -1797,7 +1797,19 @@ namespace AhoChatA
                 txtTitle.Text = title;
 
                 // 顶栏副标题：在线数 + 接入方式（各已连接渠道及设备数），不再显示加密状态。
-                txtSubtitle.Text = L10n.T("在线 ") + SafeOnline() + L10n.T(" · 接入方式：") + SafeAccessSummary();
+                var sub = L10n.T("在线 ") + SafeOnline() + L10n.T(" · 接入方式：") + SafeAccessSummary();
+                // 私聊且命中多跳路径时，追加「经 N 跳：A→B→…」，让非直达路径一眼可见
+                if (!Convs.IsChan(currentConv))
+                {
+                    try
+                    {
+                        var other = Convs.DmPeer(currentConv, bridge.SelfPeerId);
+                        var route = bridge.GetChatRoute(other);
+                        if (!string.IsNullOrEmpty(route)) sub += "\n" + route;
+                    }
+                    catch { }
+                }
+                txtSubtitle.Text = sub;
             }
             catch { }
         }
@@ -6225,17 +6237,33 @@ namespace AhoChatA
             var handshaked = jo["handshaked"] != null && (bool)jo["handshaked"];
             var safety = jo["safety"] == null ? "" : jo["safety"].ToString();
 
+            var e2 = jo["e2ee"] as Newtonsoft.Json.Linq.JObject;
+            var e2Enabled = e2 != null && e2["enabled"] != null && (bool)e2["enabled"];
+            var e2Status = e2 == null || e2["status"] == null ? "" : e2["status"].ToString();
+            var e2Fingerprint = e2 == null || e2["fingerprint"] == null ? "" : e2["fingerprint"].ToString();
+
             var info = new TextView(this);
             info.TextSize = 13;
             info.SetTextColor(Color.ParseColor("#666666"));
             info.Text =
                 L10n.T("当前会话：") + Convs.TitleOf(conv) + "\n" +
-                L10n.T("状态：") + (enabled ? L10n.T("已加密（LC1 单层·频道密码）")
-                                    : L10n.T("未加密（明文经 qaul / 蓝牙 / 局域网传输）")) + "\n" +
-                L10n.T("qaul 私聊和群聊已端到端加密，中继读不到内容。\n", "qaul chats are end-to-end encrypted. Relays cannot read them.\n") +
-                L10n.T("再加一层可让 qaul 侧连明文也拿不到。\n", "The extra layer keeps plaintext away from qaul too.\n") +
+                L10n.T("频道密码：") + (enabled ? L10n.T("已启用（LC1）") : L10n.T("未启用")) + "\n" +
+                L10n.T("端到端加密（私聊）：") + e2Status + "\n" +
+                (string.IsNullOrEmpty(e2Fingerprint) ? "" : L10n.T("对端指纹：") + e2Fingerprint + "\n") +
+                L10n.T("受保护的频道会拒收明文；私聊使用逐消息 X25519 + Ed25519 身份验证。\n") +
                 (enabled ? L10n.T("安全码：") + safety + L10n.T("\n与对方核对一致才说明是同一个密码。") : "");
             box.AddView(info);
+
+            if (Convs.IsDm(conv))
+            {
+                var test = new Button(this);
+                test.Text = L10n.T("E2EE 自检");
+                test.Click += (s, e) =>
+                {
+                    L10n.Toast(this, bridge.E2eeSelfTest(), ToastLength.Long).Show();
+                };
+                box.AddView(test);
+            }
 
             var input = new EditText(this);
             input.SetSingleLine(true);
@@ -6244,7 +6272,7 @@ namespace AhoChatA
             box.AddView(input);
 
             var dlg = L10n.Dialog(this)
-                .SetTitle(L10n.T("频道密码（LC1 端到端加密）"))
+                .SetTitle(L10n.T("加密与安全（频道密码 / E2EE）"))
                 .SetView(box)
                 .SetPositiveButton(L10n.T("保存"), (s, e) =>
                 {

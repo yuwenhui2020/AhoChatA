@@ -83,7 +83,8 @@ namespace AhoChatA
             BitchatPeerId = Hex(Sha256(NoisePublic)).Substring(0, 16);
             BitchatFingerprint = Hex(Sha256(SignPublic));
 
-            MchatId = !string.IsNullOrEmpty(MchatId) ? MchatId : DeriveMchatId(SignPublic);
+            // 参数名与字段同名：必须显式写 this.MchatId，否则赋值落在参数上，字段永远为空。
+            this.MchatId = !string.IsNullOrEmpty(MchatId) ? MchatId : DeriveMchatId(SignPublic);
         }
 
         /// <summary>

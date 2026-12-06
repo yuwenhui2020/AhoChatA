@@ -40,6 +40,7 @@ namespace AhoChatA
         public bool Speaker = true;
         public bool FromMe;          // 是否本端发起
         public int ElapsedSec;       // 通话时长
+        public string RouteText = "";  // 到对端的消息路径（经 N 跳 + 每跳 id/ip）
     }
 
     /// <summary>
@@ -95,7 +96,8 @@ namespace AhoChatA
         private byte[] _mediaKey;      // 32 字节密钥（AES-256-GCM）
         private byte[] _mediaNonce;    // 12 字节 nonce 前缀（随机 4 字节 + 序号 8 字节）
         private long _sendSeq = 0;     // 发送序列号（用于 nonce 生成）
-        private long _recvSeq = 0;     // 接收序列号（用于重放保护）
+        private long _recvSeq = 0;     // 已认证通过的最大接收序号（滑动窗口右端）
+        private ulong _recvBitmap = 0; // 重放窗口位图：bit k 表示 seq=(_recvSeq-k) 已收过（64 包）
         private readonly object _cryptoLock = new object();
 
         private CallSnapshot _snap = new CallSnapshot();
@@ -113,6 +115,13 @@ namespace AhoChatA
 
         private CancellationTokenSource _timeoutCts;
         private const int TimeoutMs = 30000;
+
+        // 音视频媒体帧的中继叠加层（由 MchatBridge 注入）：
+        // 连了中继时，加密媒体包在 UDP 直连之外再经中继/多跳发一份，
+        // 非直达场景也能通话；接收端靠 seq 滑动窗口 / 帧号去重，重复包无害。
+        internal CallMediaRelay MediaRelay;
+        private long _lastRelayRx;   // 最近一次经中继收到媒体包的时刻
+        private int _relayRxPackets; // 本轮收到中继媒体包计数（供状态展示）
 
         public VoiceCallManager(Context ctx, MchatBridge bridge)
         {
@@ -194,13 +203,20 @@ namespace AhoChatA
             CancelTimeout();
             StopRing();
             SendSignal("call-accept", s.PeerId);
-            StartAudio();
+            // 媒体（加密）通道没建起来就绝不进入 Active —— 否则用户看到"通话中"却
+            // 完全没声音，还以为对方/网络有问题，实际是安全会话未就绪。
+            if (!StartAudio())
+            {
+                Hangup(L10n.T("无法建立加密通话：与对方的安全会话尚未就绪，请稍后重试"), true);
+                return;
+            }
 
             lock (_lock)
             {
                 _snap.Phase = CallPhase.Active;
                 _snap.Note = L10n.T("通话中");
             }
+            RefreshRouteText();
             Emit();
             TryStartVideo();
         }
@@ -390,6 +406,16 @@ namespace AhoChatA
                 {
                     _vtx = new CallVideoSender(_ctx, s.PeerIp, VideoPort);
                     _vtx.SetKey(videoKey);
+                    // 中继兜底：视频分片在 UDP 直连之外再经路径发一份（非直达场景可见）
+                    var relay = MediaRelay;
+                    if (relay != null)
+                    {
+                        _vtx.PeerIdForRelay = s.PeerId;
+                        _vtx.RelaySender = (pid, wire) =>
+                        {
+                            try { relay.Sender?.Invoke(pid, CallMediaRelay.MediaVideo, wire); } catch { }
+                        };
+                    }
                     _vtx.AttachPreview(_localPreview);
                     _vtx.Start();
                 }
@@ -416,7 +442,7 @@ namespace AhoChatA
         /// <summary>软重连：通话状态不变，仅重建音视频媒体链路（meshenger 式重连）。</summary>
         private void RestartMedia()
         {
-            try { StartAudio(); } catch (Exception ex) { Log.Error("Call", "重连音频失败：" + ex.Message); }
+            try { _ = StartAudio(); } catch (Exception ex) { Log.Error("Call", "重连音频失败：" + ex.Message); }
             try { RestartVideo(); } catch (Exception ex) { Log.Error("Call", "重连视频失败：" + ex.Message); }
         }
 
@@ -505,12 +531,17 @@ namespace AhoChatA
                     {
                         CancelTimeout();
                         lock (_lock) if (string.IsNullOrEmpty(_snap.PeerIp)) _snap.PeerIp = fromIp;
-                        StartAudio();
+                        if (!StartAudio())
+                        {
+                            Hangup(L10n.T("无法建立加密通话：与对方的安全会话尚未就绪，请稍后重试"), true);
+                            return true;
+                        }
                         lock (_lock)
                         {
                             _snap.Phase = CallPhase.Active;
                             _snap.Note = L10n.T("通话中");
                         }
+                        RefreshRouteText();
                         Emit();
                         TryStartVideo();
                     }
@@ -558,6 +589,9 @@ namespace AhoChatA
                 ["fromName"] = _bridge.SelfName,
                 ["mode"] = Snapshot.Mode == CallMode.Video ? "video" : "audio",
                 ["kind"] = "callsignal",
+                // 显式带上本机局域网可达地址：被叫不再只靠 qaul 邻居表猜主叫 IP。
+                // 信令本身走 qaul Noise-KK 认证加密，此字段不可被中间人篡改。
+                ["mediaIp"] = _bridge.SelfLanIp() ?? "",
                 ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
             _bridge.SendCallSignalRaw(sig);
@@ -592,7 +626,8 @@ namespace AhoChatA
 
         /* ===================== 音频媒体 ===================== */
 
-        private void StartAudio()
+        /// <summary>建立加密语音通道。返回 false 表示麦克风初始化或安全会话失败，调用方必须挂断而非假装接通。</summary>
+        private bool StartAudio()
         {
             StopAudio();
             try
@@ -640,7 +675,7 @@ namespace AhoChatA
                 {
                     Toast(L10n.T("无法建立加密通话：与对方的安全会话尚未就绪，请稍后重试"));
                     StopAudio();
-                    return;
+                    return false;
                 }
 
                 int playBuf = AudioTrack.GetMinBufferSize(16000, ChannelOut.Mono, Android.Media.Encoding.Pcm16bit);
@@ -760,19 +795,28 @@ namespace AhoChatA
                             
                             // 加密音频包（无认证密钥时返回 null，绝不发明文）
                             byte[] packet = EncryptMediaPacket(buf.AsSpan(0, n).ToArray());
-                            if (packet != null && _udp != null) { try { _udp.Send(packet, packet.Length, ep); } catch { } }
+                            if (packet != null)
+                            {
+                                // 直连优先：UDP 能发就发（低延迟）
+                                if (_udp != null) { try { _udp.Send(packet, packet.Length, ep); } catch { } }
+                                // 中继兜底：连了中继再经路径发一份，非直达场景也能通话。
+                                // 端到端密文相同，接收端按 seq 滑动窗口去重，无副作用。
+                                TrySendViaRelay(CallMediaRelay.MediaAudio, packet);
+                            }
                         }
                     }
                     catch { }
                 }, token);
 
                 Log.Info("Call", "语音通道已建立 → " + s.PeerIp + ":" + AudioPort);
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Error("Call", "启动音频失败：" + ex.Message);
                 Toast(L10n.T("麦克风/扬声器初始化失败"));
                 StopAudio();
+                return false;
             }
         }
 
@@ -828,6 +872,19 @@ namespace AhoChatA
             if (h == null) return;
             var snap = Snapshot;
             try { h(snap); } catch { }
+        }
+
+        /// <summary>通话接通时刷新到对端的路径文本（供通话页顶栏显示）。</summary>
+        private void RefreshRouteText()
+        {
+            try
+            {
+                var s = Snapshot;
+                if (string.IsNullOrEmpty(s.PeerId)) return;
+                var text = _bridge.GetChatRoute(s.PeerId);
+                lock (_lock) _snap.RouteText = text ?? "";
+            }
+            catch { }
         }
 
         /// <summary>来电：先把通话页拉起来（有悬浮窗权限时后台也能起），再补一条通知兜底。</summary>
@@ -944,6 +1001,7 @@ private bool InitMediaCrypto()
         using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(_mediaNonce, 0, 4);
         _sendSeq = 0;
         _recvSeq = 0;
+        _recvBitmap = 0;
         try
         {
             _mediaCipher = new AesGcm(_mediaKey);
@@ -992,9 +1050,18 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
         Array.Copy(cipherPacket, 0, nonce, 0, 12);
         var seq = BinaryPrimitives.ReadInt64BigEndian(nonce.AsSpan(4));
         
-        // 重放保护：序列号必须递增。注意只在认证通过后才推进 _recvSeq ——
-        // 若先推进，攻击者发一个seq很大但tag伪造的包就能让后续所有合法包被当成重放丢弃（DoS）。
-        if (seq <= _recvSeq) return null; // 丢弃重放包
+        // 重放保护：64 包滑动窗口。局域网 UDP 会偶发乱序，若像旧版那样要求
+        // seq 严格递增（seq<=_recvSeq 一律丢），后到的合法包会被当重放丢掉 → 语音断续。
+        // 窗口内允许乱序与去重，窗口外（落后超过 64 包）仍丢弃。
+        // 关键：这里只做预判、绝不推进状态；只有 AES-GCM 认证通过后才提交窗口，
+        // 否则攻击者发一个 seq 很大但 tag 伪造的包就能把窗口推飞，使后续合法包全被丢弃（DoS）。
+        if (seq <= 0) return null;
+        if (seq <= _recvSeq)
+        {
+            ulong back = (ulong)(_recvSeq - seq);
+            if (back >= 64) return null;                       // 太旧，落在窗口外
+            if ((_recvBitmap & (1UL << (int)back)) != 0) return null;  // 窗口内已收过
+        }
         
         var ciphertextLen = cipherPacket.Length - 12 - 16;
         var ciphertext = new byte[ciphertextLen];
@@ -1006,7 +1073,19 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
         try
         {
             _mediaCipher.Decrypt(nonce, ciphertext, tag, plaintext);
-            _recvSeq = seq;   // 认证通过才推进，防伪造高seq的DoS
+            // 认证通过才提交窗口：seq 超过右端就整体左移并置位，落后则按位差置位。
+            if (seq > _recvSeq)
+            {
+                ulong shift = (ulong)(seq - _recvSeq);
+                _recvBitmap = shift >= 64 ? 0UL : (_recvBitmap << (int)shift);
+                _recvSeq = seq;
+                _recvBitmap |= 1UL;                       // bit0 = 当前最大序号
+            }
+            else
+            {
+                ulong back = (ulong)(_recvSeq - seq);
+                _recvBitmap |= (1UL << (int)back);
+            }
             return plaintext;
         }
         catch
@@ -1015,6 +1094,42 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
         }
     }
 }
+
+        /// <summary>连了中继时，把已加密媒体包再经路径发一份（非直达兜底）。</summary>
+        private void TrySendViaRelay(string media, byte[] cipherPacket)
+        {
+            var relay = MediaRelay;
+            if (relay == null || relay.Sender == null) return;
+            try
+            {
+                var s = Snapshot;
+                if (string.IsNullOrEmpty(s.PeerId)) return;
+                relay.Sender(s.PeerId, media, cipherPacket);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 收到经中继/多跳送达的媒体密文包：走与 UDP 完全相同的解密与投递链路。
+        /// 音频解密后入抖动缓冲；视频解封后喂给 CallVideoReceiver 的同一套组帧逻辑。
+        /// </summary>
+        internal void FeedRelayMedia(string media, byte[] cipherPacket)
+        {
+            if (cipherPacket == null || cipherPacket.Length == 0) return;
+            _lastRelayRx = Android.OS.SystemClock.ElapsedRealtime();
+            Interlocked.Increment(ref _relayRxPackets);
+            _lastMediaRx = _lastRelayRx;   // 中继媒体同样证明链路活着，重置看门狗
+
+            if (media == CallMediaRelay.MediaVideo)
+            {
+                // 视频：交给接收器解密+组帧（它内部有 ChaCha20 seal）
+                try { _vrx?.FeedWire(cipherPacket); } catch { }
+                return;
+            }
+            // 音频：与 UDP 接收循环一致
+            var plain = DecryptMediaPacket(cipherPacket);
+            if (plain != null) _jitterBuffer.Push(plain);
+        }
 }
 
 /// <summary>

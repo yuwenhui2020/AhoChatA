@@ -282,6 +282,7 @@
     <!-- libp2p 网络层（qaul 节点之间真正用的协议栈） -->
     <Compile Include="Libp2p\Crypto.cs" />
     <Compile Include="Crypto\MchatSeal.cs" />
+    <Compile Include="Crypto\E2eeV2.cs" />
     <Compile Include="MchatMid.cs" />
     <Compile Include="Libp2p\Multistream.cs" />
     <Compile Include="Libp2p\Noise.cs" />
@@ -311,6 +312,10 @@
     <Compile Include="Transport\MeshRouter.cs" />
     <!-- 出站队列：单线程发送 + 指数退避重传 + 超时丢弃（参考 qaul 的 retransmit 与 DTN 托管） -->
     <Compile Include="Transport\MeshOutbox.cs" />
+    <!-- DHT 源路由：内存态路由表，从消息 path 学习最短路径并按跳数优选下一跳 -->
+    <Compile Include="Transport\DhtRouteTable.cs" />
+    <Compile Include="Transport\CallMediaRelay.cs" />
+    <Compile Include="Transport\RouteProbe.cs" />
     <!-- ===== 远程桌面（对接 desk / Windows 被控端）=====
          协议与加密直接使用 desk 工程的同一份源码（源链接而非副本），
          任何一端改协议，另一端编译后立即感知，从源头杜绝"能对上、行为不一致"。 -->
