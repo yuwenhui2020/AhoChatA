@@ -115,6 +115,7 @@
     <Compile Include="DrawShareServer.cs" />
     <Compile Include="FileShareHttp.cs" />
     <Compile Include="CallVideoEngine.cs" />
+    <Compile Include="CameraGlRenderer.cs" />
     <Compile Include="CallActivity.cs" />
     <Compile Include="ChannelSettingsActivity.cs" />
     <Compile Include="IconView.cs" />

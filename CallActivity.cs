@@ -36,6 +36,7 @@ namespace AhoChatA
         private Handler _ui;
         private bool _subscribed;
         private int _remoteRotation = -1;   // 对端画面旋转角，避免重复应用
+        private int _remoteFrameW = -1, _remoteFrameH = -1;  // 对端帧尺寸，变化时也要重算
         private int _localRotation = -1;    // 本端预览旋转角
         private bool _cameraPermissionAsked;
         private bool _cameraPermissionDenied;
@@ -411,24 +412,38 @@ namespace AhoChatA
         /// 把解码出来的横躺帧（传感器原始方向，固定 640x480）按给定角度转正并居中铺满视图。
         /// deg=0/90/180/270；mirror=前置本地预览时水平镜像。
         /// </summary>
-        private void ApplyVideoTransform(TextureView view, int deg, bool mirror)
+        private void ApplyVideoTransform(TextureView view, int deg, bool mirror, int srcW, int srcH)
         {
             if (view == null || view.Width <= 0 || view.Height <= 0) return;
+            // 发送端 GLES 输出的是正立 480x640（3:4），收到帧尺寸前的默认也用它。
+            if (srcW <= 0 || srcH <= 0) { srcW = 480; srcH = 640; }
             deg = ((deg % 360) + 360) % 360;
             float vw = view.Width, vh = view.Height;
             float cx = vw / 2f, cy = vh / 2f;
 
-            // TextureView 默认已把解码/摄像头帧拉伸铺满整个视图，矩阵作用于该视图坐标系。
-            // 所以不能再拿固定源尺寸(640x480)二次缩放——那会把旋转后的画面缩小、产生黑边。
-            // 旋转 90/270 后内容的等效宽高互换，只需按视图宽高比放大到 cover 即可。
-            bool quarter = (deg == 90 || deg == 270);
-            float effW = quarter ? vh : vw;   // 旋转后内容在视图坐标系里的等效宽
-            float effH = quarter ? vw : vh;
-            float scale = Math.Max(vw / effW, vh / effH);
-
             var m = new Matrix();
-            m.PostRotate(deg, cx, cy);
-            if (scale > 1.001f) m.PostScale(scale, scale, cx, cy);
+
+            // 发送端 GLES 已把画面转成竖屏正立 480x640，帧头 rotation=0。
+            // 接收端只需等比 contain 到视图、居中留黑边：不旋转、不镜像、不裁剪。
+            //
+            // 【关键坑】TextureView.setTransform 的矩阵作用在"归一化纹理坐标 [0,1]²"上，
+            // 不是像素空间！若用 SetRectToRect(new RectF(0,0,480,640), viewRect,...)，
+            // 会把纹理坐标放大约 480 倍，画面只剩左上角一条色带铺满全屏（表现为全红）。
+            // 正确做法：先按帧/视图比例算出 contain 后的像素尺寸与居中偏移，
+            // 再把 [0,1]² 用 setScale(dw,dh)+postTranslate(dx,dy) 映射到该矩形。
+            bool quarter = (deg == 90 || deg == 270);
+            float fw = quarter ? srcH : srcW;   // 旋转后源帧显示宽
+            float fh = quarter ? srcW : srcH;   // 旋转后源帧显示高
+            float scale = Math.Min(vw / fw, vh / fh);   // contain：等比，取较小缩放
+            float dw = fw * scale, dh = fh * scale;      // 目标显示像素尺寸
+            float dx = (vw - dw) / 2f, dy = (vh - dh) / 2f;
+            // TextureView 默认已把 buffer 拉伸铺满 view，用户矩阵作用在"已铺满"内容上，
+            // 故用相对 view 的比例缩放（<=1），再平移到居中位置。
+            m.SetScale(dw / vw, dh / vh);
+            m.PostTranslate(dx, dy);
+            // 旋转/镜像仅在回退路径(deg!=0)或本地预览(mirror)才需要；
+            // 正常 GLES 路径 deg=0 且远端不镜像，保持上面的纯 contain。
+            if (deg != 0) m.PostRotate(deg, cx, cy);
             if (mirror) m.PostScale(-1f, 1f, cx, cy);
             view.SetTransform(m);
         }
@@ -437,21 +452,25 @@ namespace AhoChatA
         private void ApplyRemoteRotation()
         {
             int deg = _call == null ? 0 : _call.RemoteVideoRotation;
-            if (deg == _remoteRotation && _remote.Width > 0) return;
+            int fw = _call == null ? 0 : _call.RemoteFrameWidth;
+            int fh = _call == null ? 0 : _call.RemoteFrameHeight;
+            if (deg == _remoteRotation && fw == _remoteFrameW && fh == _remoteFrameH && _remote.Width > 0) return;
             _remoteRotation = deg;
-            ApplyVideoTransform(_remote, deg, false);
+            _remoteFrameW = fw; _remoteFrameH = fh;
+            ApplyVideoTransform(_remote, deg, false, fw, fh);
         }
 
-        /// <summary>本端预览：按本端传感器/屏幕方向转正，前置摄像头水平镜像。</summary>
+        /// <summary>
+        /// 本端预览：画面已由 GLES 同源渲染器旋转成正立、镜像好、并按小窗比例 contain，
+        /// TextureView 这里必须保持单位矩阵——再叠加任何旋转/缩放都会破坏"所见即所发"。
+        /// </summary>
         private void ApplyLocalRotation()
         {
-            if (_call == null) return;
-            int deg = _call.LocalVideoRotation;
-            bool front = true;
-            try { front = _call.IsFrontCamera; } catch { }
-            if (deg == _localRotation && _local.Width > 0) return;
-            _localRotation = deg;
-            ApplyVideoTransform(_local, deg, front);
+            if (_call == null || _local == null) return;
+            // 只在第一次（或纹理尺寸变化）设置一次单位矩阵即可
+            if (_localRotation == 0 && _local.Width > 0) return;
+            _localRotation = 0;
+            _local.SetTransform(new Matrix());
         }
 
         /// <summary>把 TextureView 的三个回调拆成三个委托，省得为两个视图写两个类。</summary>

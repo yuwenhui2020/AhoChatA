@@ -122,6 +122,9 @@ namespace AhoChatA
         public int RemoteVideoRotation { get { try { return _vrx == null ? 0 : _vrx.RemoteRotation; } catch { return 0; } } }
         /// <summary>当前是否使用前置摄像头（本地预览据此决定是否镜像）。</summary>
         public bool IsFrontCamera { get { try { return _vtx == null || _vtx.IsFront; } catch { return true; } } }
+        /// <summary>对端解码帧真实宽高（发送端 GLES 输出正立 480x640，渲染端等比 contain）。</summary>
+        public int RemoteFrameWidth { get { try { return _vrx == null ? 480 : _vrx.FrameWidth; } catch { return 480; } } }
+        public int RemoteFrameHeight { get { try { return _vrx == null ? 640 : _vrx.FrameHeight; } catch { return 640; } } }
         /// <summary>对端旋转角变化（任意线程，界面切主线程应用）。参数为顺时针度数。</summary>
         public event Action<int> VideoRotationChanged;
 
@@ -400,6 +403,11 @@ namespace AhoChatA
                     _vrx.OnRotationChanged += deg =>
                     {
                         try { VideoRotationChanged?.Invoke(deg); } catch { }
+                    };
+                    // 解码帧尺寸确定/变化时重算 transform（发送端 GLES 输出竖屏尺寸）
+                    _vrx.OnFrameSizeChanged += () =>
+                    {
+                        try { VideoRotationChanged?.Invoke(_vrx.RemoteRotation); } catch { }
                     };
                     // 连续丢帧 / 解码停滞时请对端立刻补一个关键帧（PLI），别干等下一个周期 IDR
                     _vrx.OnNeedKeyFrame += () =>

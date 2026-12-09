@@ -117,10 +117,12 @@ namespace AhoChatA
     /// <summary>本端视频：Camera2 采集 → 硬编 → UDP 发给对端。</summary>
     public sealed class CallVideoSender : IDisposable
     {
-        // 分辨率/码率直接决定单帧被拆成多少个 UDP 包：包数越多，整帧凑齐的概率越低
-        // （丢任一片就得整帧丢弃）。640x480@600kbps 下 IDR 约 20~35 片，局域网可用；
-        // 再配合 PLI 补关键帧，丢包后能立刻恢复。
-        private const int TargetW = 640, TargetH = 480, Fps = 24, Bitrate = 600000;
+        // 发送端直接编码"竖屏正立"帧（所见即所发）：GLES 把 sensor 横躺帧
+        // 640x480 旋转 90° 后渲染进编码器，输出 480x640。3:4 与旋转后源帧
+        // 比例完全一致——绝不拉伸（之前 480x960 把 3:4 硬拉成 1:2，比例全错）。
+        // 同一帧同时渲染到本地小窗，本机所见 = 编码所发 = 对方所见。
+        private const int TargetW = 480, TargetH = 640, Fps = 24, Bitrate = 700000;
+        private const int SensorW = 640, SensorH = 480;   // sensor 原始横躺帧尺寸
 
         private readonly Context _ctx;
         private readonly string _peerIp;
@@ -134,6 +136,8 @@ namespace AhoChatA
         private Surface _encSurface;
         private Surface _previewSurface;
         private SurfaceTexture _previewTex;
+        private Surface _cameraInputSurface;   // Camera2 的采集 target（GLES cameraTex 或编码器直连）
+        private CameraGlRenderer _gl;   // GLES 旋转渲染：sensor 横躺帧 -> 竖屏正立编码帧
         private UdpClient _udp;
         private IPEndPoint _ep;
         private volatile VideoSeal _seal;   // 由 VoiceCallManager 注入已认证会话密钥
@@ -241,6 +245,15 @@ namespace AhoChatA
                     " → 显示旋转=" + _displayRotation + "° 前置=" + _front);
 
                 StartEncoder();
+                // GLES 同源渲染器：sensor 横躺帧旋转成竖屏正立后，同一帧既送编码器，
+                // 也送本地预览 TextureView（见 Init 里的 previewTex），保证所见即所发。
+                // 前置摄像头小窗做镜像；EGL context 与 OnFrameAvailable 同在 MainLooper 线程。
+                _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, _front);
+                if (!_gl.Init(_encSurface, _previewTex, _handler))
+                {
+                    Log.Error("CallVideo", "GLES 渲染器初始化失败，退回直连编码");
+                    _gl.Dispose(); _gl = null;
+                }
                 _cm.OpenCamera(id, new CamCallback(this), _handler);
             }
             catch (Exception ex)
@@ -270,6 +283,19 @@ namespace AhoChatA
                     }
                     catch { }
                     UpdateDisplayRotation();
+                    // 旋转角与镜像随前后摄变化，必须重建同源渲染器，否则小窗/编码方向错乱。
+                    try
+                    {
+                        _gl?.Dispose(); _gl = null;
+                        _cameraInputSurface?.Release(); _cameraInputSurface = null;
+                        _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, _front);
+                        if (!_gl.Init(_encSurface, _previewTex, _handler))
+                        {
+                            Log.Warn("CallVideo", "切换后 GLES 重建失败，退回直连");
+                            _gl.Dispose(); _gl = null;
+                        }
+                    }
+                    catch (Exception ex) { Log.Warn("CallVideo", "GLES 重建异常：" + ex.Message); }
                     Log.Info("CallVideo", "切换摄像头 → 显示旋转=" + _displayRotation + "° 前置=" + _front);
                     _cm.OpenCamera(id, new CamCallback(this), _handler);
                 }
@@ -412,13 +438,26 @@ namespace AhoChatA
             try
             {
                 _cam = dev;
-                var targets = new List<Surface> { _encSurface };
-                if (_previewTex != null)
+                // 所见即所发：Camera2 只把 sensor 横躺帧送进 GLES 的 cameraTex。
+                // GLES 旋转成正立后，同一帧既渲染到编码器、也渲染到本地预览 surface
+                // （在 CameraGlRenderer.Init 里已绑定 previewTex），两条输出共用一份源。
+                // 绝不再让 Camera2 直写预览 TextureView —— 那会绕开旋转，产生横躺小窗。
+                if (_gl != null && _gl.CameraTexture != null)
                 {
-                    _previewTex.SetDefaultBufferSize(_w, _h);
-                    _previewSurface = new Surface(_previewTex);
-                    targets.Add(_previewSurface);
+                    _cameraInputSurface = new Surface(_gl.CameraTexture);
                 }
+                else
+                {
+                    // GLES 不可用才回退旧路径：直连编码 + 独立的 sensor 横躺预览。
+                    _cameraInputSurface = _encSurface;
+                    if (_previewTex != null)
+                    {
+                        _previewTex.SetDefaultBufferSize(SensorW, SensorH);
+                        _previewSurface = new Surface(_previewTex);
+                    }
+                }
+                var targets = new List<Surface> { _cameraInputSurface };
+                if (_previewSurface != null && _previewSurface != _cameraInputSurface) targets.Add(_previewSurface);
                 dev.CreateCaptureSession(targets, new SessionStateCallback(OnSessionReady, s =>
                 {
                     Log.Error("CallVideo", "采集会话创建失败");
@@ -433,11 +472,12 @@ namespace AhoChatA
             {
                 _session = session;
                 var req = _cam.CreateCaptureRequest(CameraTemplate.Record);
-                req.AddTarget(_encSurface);
-                if (_previewSurface != null) req.AddTarget(_previewSurface);
+                req.AddTarget(_cameraInputSurface);
+                if (_previewSurface != null && _previewSurface != _cameraInputSurface) req.AddTarget(_previewSurface);
                 try { req.Set(CaptureRequest.ControlMode, (Java.Lang.Integer)(int)ControlMode.Auto); } catch { }
                 session.SetRepeatingRequest(req.Build(), null, _handler);
-                Log.Info("CallVideo", "视频发送已启动 " + _w + "x" + _h + " → " + _peerIp + ":" + _peerPort);
+                Log.Info("CallVideo", "视频发送已启动 " + _w + "x" + _h +
+                    (_gl != null ? " (GLES竖屏正立)" : " (直连)") + " → " + _peerIp + ":" + _peerPort);
             }
             catch (Exception ex) { Log.Error("CallVideo", "启动采集失败：" + ex.Message); }
         }
@@ -533,7 +573,9 @@ namespace AhoChatA
                 {
                     int off = i * CallVideoProtocol.MaxPayload;
                     int len = Math.Min(CallVideoProtocol.MaxPayload, payload.Length - off);
-                    var pkt = CallVideoProtocol.Pack(frameId, i, total, key, payload, off, len, _displayRotation / 90);
+                    // 发送端已用 GLES 把帧转成竖屏正立；回退直连路径才带旋转角让接收端补偿。
+                    int rotationQuarter = _gl == null ? (_displayRotation / 90) : 0;
+                    var pkt = CallVideoProtocol.Pack(frameId, i, total, key, payload, off, len, rotationQuarter);
                     var seal = _seal;
                     if (seal == null) continue;   // 无认证密钥绝不发明文视频帧
                     var wire = seal.Seal(pkt);
@@ -676,6 +718,8 @@ namespace AhoChatA
             _alive = false;
             try { _drain?.Join(400); } catch { }
             CloseCamera();
+            try { _gl?.Dispose(); } catch { } _gl = null;
+            try { _cameraInputSurface?.Release(); } catch { } _cameraInputSurface = null;
             try { _enc?.Stop(); } catch { }
             try { _enc?.Release(); } catch { }
             _enc = null;
@@ -718,7 +762,8 @@ namespace AhoChatA
 
         private MediaCodec _dec;
         private Surface _surface;
-        private int _w = 640, _h = 480;
+        // 发送端 GLES 输出正立 480x640，解码默认也按它；真实尺寸以 OutputFormat 为准。
+        private int _w = 480, _h = 640;
 
         private readonly object _lock = new object();
         private readonly Dictionary<uint, Frame> _frames = new Dictionary<uint, Frame>();
@@ -755,6 +800,9 @@ namespace AhoChatA
         /// <summary>连续丢帧、需要请对端立刻补一个关键帧（IDR）时触发。</summary>
         public event Action OnNeedKeyFrame;
 
+        /// <summary>解码帧尺寸确定/变化（OutputFormatChanged）时触发，渲染端据此重算 transform。</summary>
+        public event Action OnFrameSizeChanged;
+
         /// <summary>
         /// 对端画面旋转角变化（0/90/180/270）：来自视频帧头，告知渲染端把画面转正。
         /// 参数即顺时针旋转度数。
@@ -778,6 +826,9 @@ namespace AhoChatA
 
         public int Fps { get { return _fps; } }
         public bool RenderReady { get { return _surface != null; } }
+        /// <summary>解码后帧的真实宽高（来自 OutputFormat），供渲染端按真实比例做 cover 缩放。</summary>
+        public int FrameWidth { get { return _w; } }
+        public int FrameHeight { get { return _h; } }
 
         public CallVideoReceiver(int port) { _port = port; }
 
@@ -1071,7 +1122,11 @@ namespace AhoChatA
                         var fmt = dec.OutputFormat;
                         int w = fmt.GetInteger(MediaFormat.KeyWidth);
                         int h = fmt.GetInteger(MediaFormat.KeyHeight);
-                        if (w > 0 && h > 0) { _w = w; _h = h; }
+                        if (w > 0 && h > 0 && (w != _w || h != _h))
+                        {
+                            _w = w; _h = h;
+                            try { OnFrameSizeChanged?.Invoke(); } catch { }
+                        }
                     }
                     catch { }
                     continue;
