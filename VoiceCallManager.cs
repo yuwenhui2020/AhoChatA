@@ -433,13 +433,19 @@ namespace AhoChatA
                         if (!string.IsNullOrEmpty(pid)) SendSignal("call-video-key", pid);
                     };
                     // 对端网络丢包严重，请本端降码率（自适应码率反馈）
+                    // 携带精确丢包率，让对端按严重程度分级降码率，避免一刀切伤画质。
+                    _vrx.OnVideoLossRate += rate =>
+                    {
+                        string pid;
+                        lock (_lock) pid = _snap.PeerId;
+                        if (!string.IsNullOrEmpty(pid))
+                            SendSignal("call-video-loss", pid, new Dictionary<string, object> { ["rate"] = rate });
+                    };
                     _vrx.OnVideoLoss += () =>
                     {
                         string pid;
                         lock (_lock) pid = _snap.PeerId;
                         if (!string.IsNullOrEmpty(pid)) SendSignal("call-video-loss", pid);
-                        // 本地也降码率（自适应码率反馈闭环）
-                        try { _vtx?.OnLossFeedback(); } catch { }
                     };
                     if (_remoteSurface != null) _vrx.AttachSurface(_remoteSurface);
                     _vrx.Start();
@@ -529,14 +535,15 @@ namespace AhoChatA
         /// <summary>
         /// 根据网络状况更新带宽估计，并通知视频发送端调整码率
         /// </summary>
-        private void UpdateBandwidthEstimate(bool lossReported)
+        private void UpdateBandwidthEstimate(bool lossReported, double lossRate = 0.15)
         {
             long now = Android.OS.SystemClock.ElapsedRealtime();
-            
+
             if (lossReported)
             {
-                // 收到丢包反馈：指数退避降低带宽估计
-                _estimatedBandwidthBps = Math.Max(MinBandwidthBps, (long)(_estimatedBandwidthBps * 0.75));
+                // 按丢包率分级退避：越堵降得越狠，但不一次打到底
+                double factor = lossRate < 0.05 ? 0.92 : (lossRate < 0.15 ? 0.85 : 0.75);
+                _estimatedBandwidthBps = Math.Max(MinBandwidthBps, (long)(_estimatedBandwidthBps * factor));
             }
             else
             {
@@ -547,7 +554,7 @@ namespace AhoChatA
                 }
             }
 
-            // 通知视频发送端调整码率
+            // 通知视频发送端更新码率上限（天花板），具体码率由发送端 AIMD 决定
             try { _vtx?.SetTargetBitrate(_estimatedBandwidthBps); } catch { }
         }
 
@@ -557,7 +564,7 @@ namespace AhoChatA
         /// 处理一条通话信令。fromIp 是本条 TCP 帧的真实来源地址（用来做媒体目标，最可靠）。
         /// 返回 true 表示这是通话信令，已被消费。
         /// </summary>
-        public bool HandleSignal(string type, string fromPeerId, string fromName, string toPeerId, string fromIp, string mode)
+        public bool HandleSignal(string type, string fromPeerId, string fromName, string toPeerId, string fromIp, string mode, double rate = -1)
         {
             if (string.IsNullOrEmpty(type)) return false;
             if (!string.IsNullOrEmpty(toPeerId) && toPeerId != _bridge.SelfPeerId) return true;   // 不是给我的
@@ -632,10 +639,12 @@ namespace AhoChatA
 
                 // 对端网络丢包严重，请本端降码率（自适应码率反馈）
                 case "call-video-loss":
-                    try { _vtx?.OnLossFeedback(); } catch { }
+                    // rate<0 表示老对端未携带数值，按中度丢包 0.15 兼容处理
+                    double lossRate = rate < 0 ? 0.15 : rate;
+                    try { _vtx?.OnLossFeedback(lossRate); } catch { }
                     // 记录丢包事件用于带宽估计
                     _lastLossFeedback = Android.OS.SystemClock.ElapsedRealtime();
-                    UpdateBandwidthEstimate(false); // 收到丢包反馈，降低带宽估计
+                    UpdateBandwidthEstimate(true, lossRate); // 收到丢包反馈，降低带宽估计
                     return true;
 
                 // 对端发起软重连：通话状态不变，仅重建本端媒体链路
@@ -647,7 +656,7 @@ namespace AhoChatA
             return false;
         }
 
-        private void SendSignal(string type, string to)
+        private void SendSignal(string type, string to, Dictionary<string, object> extra = null)
         {
             var sig = new Dictionary<string, object>
             {
@@ -663,6 +672,7 @@ namespace AhoChatA
                 ["mediaIp"] = _bridge.SelfLanIp() ?? "",
                 ["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
+            if (extra != null) foreach (var kv in extra) sig[kv.Key] = kv.Value;
             _bridge.SendCallSignalRaw(sig);
         }
 

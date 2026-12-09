@@ -8341,7 +8341,9 @@ namespace AhoChatA
             // > TCP/qaul 帧的真实来源地址 > 邻居表猜测。避免对方邻居表查不到就通话失败。
             string mediaIp = Msg.Str(msg, "mediaIp");
             if (!IsUsableMediaIp(mediaIp)) mediaIp = fromAddress;
-            if (voiceCall.HandleSignal(sigType, sigFrom, sigFromName, sigTo, mediaIp, sigMode))
+            // 自适应码率：携带精确丢包率（0..1），老对端无此字段时传 -1 走兼容分支
+            double sigRate = msg.ContainsKey("rate") ? Msg.Num(msg, "rate", -1) : -1;
+            if (voiceCall.HandleSignal(sigType, sigFrom, sigFromName, sigTo, mediaIp, sigMode, sigRate))
                 Emit("callsignal", msg);
         }
 

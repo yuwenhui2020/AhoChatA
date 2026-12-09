@@ -110,6 +110,12 @@
 			android:exported="false"
 			android:foregroundServiceType="dataSync" />
 
+		<!-- 视频通话悬浮窗：切后台/息屏时显示对方画面并保活（需 SYSTEM_ALERT_WINDOW 权限） -->
+		<service
+			android:name="com.ztwl.CallVideoFloatService"
+			android:exported="false"
+			android:foregroundServiceType="camera" />
+
 		<!-- 音乐前台服务：通知栏/锁屏控制播放（mediaPlayback 类型，Android 10+ 要求显式声明） -->
 		<service
 			android:name="com.Ahochat.android.MusicService"

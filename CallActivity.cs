@@ -163,7 +163,14 @@ namespace AhoChatA
                     Window.DecorView.SystemUiVisibility = (StatusBarVisibility)SystemUiFlags.Visible;
             }
             catch { }
+
+            // 回到前台：关闭后台视频浮窗，并把本页 surface 重新交给解码器
+            // （浮窗期间对端画面绑在浮窗的 TextureView 上，回来必须切回本页）。
+            try { CallVideoFloatService.Hide(this); } catch { }
             Bind();
+            if (_remoteSurface != null) _call?.AttachRemoteSurface(_remoteSurface);
+            if (_localTexture != null && CheckSelfPermission(Android.Manifest.Permission.Camera) == Permission.Granted)
+                _call?.AttachLocalPreview(_localTexture);
         }
 
         private void Bind()
@@ -191,6 +198,15 @@ namespace AhoChatA
 
         protected override void OnPause()
         {
+            // 视频通话中退出前台（按 Home / 切到别的 App）：弹出视频悬浮窗，
+            // 让进程存活且用户能继续看到对方画面；挂断由浮窗按钮或通话状态事件收尾。
+            try
+            {
+                var snap = _call?.Snapshot;
+                if (snap != null && snap.Phase == CallPhase.Active && snap.Mode == CallMode.Video)
+                    CallVideoFloatService.Show(this);
+            }
+            catch { }
             // 通话仍在进行时不取消订阅：界面退到后台也要能感知挂断
             base.OnPause();
         }

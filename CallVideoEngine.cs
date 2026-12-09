@@ -77,13 +77,17 @@ namespace AhoChatA
         public const int HeaderSize = 12;
         public const uint Magic = 0x4C435631;   // "LCV1"
 
-        // buf[3] 低 2 位：bit0=关键帧，bit1..2=旋转四分数(0..3, 表示 0/90/180/270°)
-        // 屏幕共享 ShareCast 不传 rotation，默认 0，协议完全兼容。
-        public static byte[] Pack(uint frameId, int index, int total, bool key, byte[] data, int offset, int count, int rotationQuarter = 0)
+        // 流类型（多路复用：摄像头 / 屏幕共享）。值即分片头里的 streamId。
+        public const int StreamCamera = 0;   // 摄像头主画面（老包 streamId 恒为 0，兼容）
+        public const int StreamScreen = 1;   // 屏幕共享画面
+
+        // buf[3]：bit0=关键帧，bit1..2=旋转四分数(0..3)，bit3..4=流类型(0..3)
+        // 老发送端不写 streamId 位（恒 0），老接收端忽略新增位——完全向后兼容。
+        public static byte[] Pack(uint frameId, int index, int total, bool key, byte[] data, int offset, int count, int rotationQuarter = 0, int streamId = StreamCamera)
         {
             var buf = new byte[HeaderSize + count];
             buf[0] = (byte)'L'; buf[1] = (byte)'C'; buf[2] = 1;
-            buf[3] = (byte)((key ? 1 : 0) | ((rotationQuarter & 3) << 1));
+            buf[3] = (byte)((key ? 1 : 0) | ((rotationQuarter & 3) << 1) | ((streamId & 3) << 3));
             buf[4] = (byte)(frameId >> 24); buf[5] = (byte)(frameId >> 16); buf[6] = (byte)(frameId >> 8); buf[7] = (byte)frameId;
             buf[8] = (byte)(total >> 8); buf[9] = (byte)total;
             buf[10] = (byte)(index >> 8); buf[11] = (byte)index;
@@ -93,17 +97,24 @@ namespace AhoChatA
 
         public static bool Unpack(byte[] buf, int len, out uint frameId, out int index, out int total, out bool key, out int payloadOffset, out int payloadLen)
         {
-            int rotation;
-            return Unpack(buf, len, out frameId, out index, out total, out key, out payloadOffset, out payloadLen, out rotation);
+            int rotation, stream;
+            return Unpack(buf, len, out frameId, out index, out total, out key, out payloadOffset, out payloadLen, out rotation, out stream);
         }
 
         public static bool Unpack(byte[] buf, int len, out uint frameId, out int index, out int total, out bool key, out int payloadOffset, out int payloadLen, out int rotationQuarter)
         {
-            frameId = 0; index = 0; total = 0; key = false; payloadOffset = 0; payloadLen = 0; rotationQuarter = 0;
+            int stream;
+            return Unpack(buf, len, out frameId, out index, out total, out key, out payloadOffset, out payloadLen, out rotationQuarter, out stream);
+        }
+
+        public static bool Unpack(byte[] buf, int len, out uint frameId, out int index, out int total, out bool key, out int payloadOffset, out int payloadLen, out int rotationQuarter, out int streamId)
+        {
+            frameId = 0; index = 0; total = 0; key = false; payloadOffset = 0; payloadLen = 0; rotationQuarter = 0; streamId = StreamCamera;
             if (len <= HeaderSize) return false;
             if (buf[0] != 'L' || buf[1] != 'C' || buf[2] != 1) return false;
             key = (buf[3] & 1) != 0;
             rotationQuarter = (buf[3] >> 1) & 3;
+            streamId = (buf[3] >> 3) & 3;
             frameId = ((uint)buf[4] << 24) | ((uint)buf[5] << 16) | ((uint)buf[6] << 8) | buf[7];
             total = (buf[8] << 8) | buf[9];
             index = (buf[10] << 8) | buf[11];
@@ -201,14 +212,16 @@ namespace AhoChatA
         // 没有起始码，接收端 ExtractCsd 永远抽不到 SPS/PPS，解码器起不来。
         private byte[] _sps, _pps;
 
-        // 自适应码率：收到对端丢包反馈时温和降码率缓解拥塞，网络恢复后缓慢回升（抗弱网）。
-        // 最低码率抬高到 1Mbps——局域网偶发丢包不该把画质打到马赛克级别。
-        private int _bitrate = Bitrate, _maxBitrate = Bitrate, _minBitrate = 1000000;
+        // —— 自适应码率（AIMD：加性增 / 乘性减）——
+        // 起点 2.5Mbps（清晰度基线），好网可上探到 3.2Mbps，弱网最低 1.2Mbps（防马赛克）。
+        // 降码率按丢包率分级：越拥塞降得越狠，快速脱离卡顿；回升缓慢且只在连续稳定后进行，
+        // 避免在阈值附近来回跳变造成"糊一下清一下"的观感。
+        private const int MaxAdaptiveBitrate = 3200000;
+        private const int MinAdaptiveBitrate = 1200000;
+        private int _bitrate = Bitrate, _minBitrate = MinAdaptiveBitrate;
+        private int _ceilingBitrate = MaxAdaptiveBitrate;  // 外部带宽估计给出的上限
         private long _lastLossTs, _lastAdaptTs;
-        
-        // 带宽估计：支持外部设置目标码率（自适应码率反馈）
-        private int _targetBitrate = Bitrate;
-        private long _lastBitrateUpdate = 0;
+        private int _stableTicks;   // 连续无丢包的自适应周期数（回升需累计到阈值）
 
         public CallVideoSender(Context ctx, string peerIp, int peerPort)
         {
@@ -349,39 +362,48 @@ namespace AhoChatA
             catch (Exception ex) { Log.Warn("CallVideo", "请求关键帧失败：" + ex.Message); }
         }
 
-        /// <summary>收到对端丢包反馈：降码率以缓解拥塞（自适应码率）。</summary>
-        public void OnLossFeedback()
+        /// <summary>
+        /// 收到对端丢包反馈：按丢包率分级降码率（AIMD 的乘性减）。
+        /// lossRate ∈ [0,1]；老对端不带数值时按中度丢包 0.15 处理，保持兼容。
+        /// 降幅分级：轻微 6% / 中度 14% / 严重 25%，越堵降得越狠，快速脱离卡顿。
+        /// </summary>
+        public void OnLossFeedback(double lossRate = 0.15)
         {
-            _lastLossTs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-            // 温和降码率：局域网偶发丢包不该把画质打到马赛克（原来一次降30%，两次就糊了）。
-            int next = (int)(_bitrate * 0.9);
+            if (lossRate < 0) lossRate = 0;
+            if (lossRate > 1) lossRate = 1;
+            long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            // 节流：1 秒内多次反馈只响应一次，避免叠加降到底
+            if (now - _lastLossTs < 1000) return;
+            _lastLossTs = now;
+            _stableTicks = 0;   // 有丢包 → 清零连续稳定计数，回升需重新开始累计
+
+            double factor;
+            if (lossRate < 0.05) factor = 0.94;       // 轻微抖动：少降，保画质
+            else if (lossRate < 0.15) factor = 0.86;  // 中度丢包
+            else factor = 0.75;                        // 严重拥塞：快速退让，优先流畅
+
+            int next = (int)(_bitrate * factor);
             if (next < _minBitrate) next = _minBitrate;
             if (next != _bitrate)
             {
                 _bitrate = next;
-                _targetBitrate = _bitrate; // 同步目标码率
                 ApplyBitrate();
-                Log.Info("CallVideo", "丢包反馈 → 降码率至 " + (_bitrate / 1000) + "kbps");
+                Log.Info("CallVideo", "丢包 " + (lossRate * 100).ToString("0") + "% → 降码率至 " + (_bitrate / 1000) + "kbps");
             }
         }
 
         /// <summary>
-        /// 从外部（VoiceCallManager）设置目标码率（自适应码率反馈）。
+        /// 外部（VoiceCallManager）根据带宽估计设置码率上限（天花板）。
+        /// 只收紧上限，不直接把当前码率打下去——当前码率由 OnLossFeedback 分级控制，
+        /// 两套逻辑分开，避免互相踩导致画面忽清忽糊。
         /// </summary>
         public void SetTargetBitrate(long targetBps)
         {
-            int target = (int)Math.Max(_minBitrate, Math.Min(_maxBitrate, targetBps));
-            if (target != _targetBitrate)
+            int ceiling = (int)Math.Max(_minBitrate, Math.Min(MaxAdaptiveBitrate, targetBps));
+            if (ceiling != _ceilingBitrate)
             {
-                _targetBitrate = target;
-                _lastBitrateUpdate = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-                // 如果目标码率低于当前码率，立即应用；否则等待自适应回升
-                if (target < _bitrate)
-                {
-                    _bitrate = target;
-                    ApplyBitrate();
-                }
-                Log.Info("CallVideo", "外部设置目标码率 → " + (target / 1000) + "kbps");
+                _ceilingBitrate = ceiling;
+                Log.Info("CallVideo", "带宽估计 → 码率上限 " + (ceiling / 1000) + "kbps");
             }
         }
 
@@ -526,18 +548,20 @@ namespace AhoChatA
                     if (nm - _lastAdaptTs > 3000)
                     {
                         _lastAdaptTs = nm;
-                        // 长时间没收到丢包反馈且未到上限 → 缓慢回升码率，吃回带宽
-                        if (nm - _lastLossTs > 8000 && _bitrate < _maxBitrate)
+                        // 3 秒周期内无丢包反馈 → 累计一个稳定周期
+                        if (nm - _lastLossTs > 3000) _stableTicks++;
+                        else _stableTicks = 0;
+
+                        // 连续 2 个稳定周期（约 6 秒无丢包）才回升：避免在丢包阈值附近
+                        // 来回跳变造成"糊一下清一下"。加性增每次 +5%，缓慢吃回带宽，
+                        // 且永不超过外部带宽估计给出的天花板。
+                        int ceiling = _ceilingBitrate;
+                        if (_stableTicks >= 2 && _bitrate < ceiling)
                         {
-                            _bitrate = Math.Min(_maxBitrate, (int)(_bitrate * 1.1));
-                            _targetBitrate = _bitrate; // 同步目标码率
+                            int next = (int)(_bitrate * 1.05);
+                            _bitrate = Math.Min(ceiling, next);
                             ApplyBitrate();
-                        }
-                        // 外部设置的目标码率高于当前码率时，缓慢追赶
-                        else if (_targetBitrate > _bitrate && nm - _lastBitrateUpdate > 5000)
-                        {
-                            _bitrate = Math.Min(_targetBitrate, (int)(_bitrate * 1.05));
-                            ApplyBitrate();
+                            Log.Info("CallVideo", "链路稳定 → 回升码率至 " + (_bitrate / 1000) + "kbps");
                         }
                     }
 
@@ -893,6 +917,8 @@ namespace AhoChatA
 
         /// <summary>丢包率超阈值时触发，请本端通知对端降码率（自适应码率反馈）。</summary>
         public event Action OnVideoLoss;
+        /// <summary>携带精确丢包率(0..1)的反馈，供发送端分级调整码率。</summary>
+        public event Action<double> OnVideoLossRate;
 
         /// <summary>
         /// 收到发送端的目标码率设置（自适应码率反馈）。
@@ -1123,10 +1149,12 @@ namespace AhoChatA
             double loss = 1.0 - (double)_receivedParts / _expectedParts;
             _expectedParts = 0;
             _receivedParts = 0;
-            // 阈值放宽到 20%：UDP 偶发抖动不必立刻牺牲画质（清晰度优先）。
-            if (loss > 0.20)   // 丢包率超 20% → 通知对端降码率
+            // 分级反馈：5% 起报（携带精确丢包率），让发送端按严重程度分级降码率，
+            // 而不是布尔式"一丢包就降"导致偶发抖动也伤画质。
+            if (loss > 0.05)
             {
-                try { OnVideoLoss?.Invoke(); } catch { }
+                try { OnVideoLossRate?.Invoke(loss); } catch { }
+                if (loss > 0.20) { try { OnVideoLoss?.Invoke(); } catch { } }
             }
         }
 
