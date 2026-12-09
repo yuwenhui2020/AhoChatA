@@ -247,12 +247,13 @@ namespace AhoChatA
                 GLES20.GlTexParameteri(GL_TEXTURE_EXTERNAL_OES, 0x2800 /*MAG_FILTER*/, GL_LINEAR);
 
                 _cameraTex = new SurfaceTexture(_texId);
-                // 按 sensor 原始横躺帧尺寸，与 CallVideoEngine 的 SensorW/SensorH 一致
-                _cameraTex.SetDefaultBufferSize(640, 480);
+                // sensor 横躺帧是竖屏输出的旋转：sensorW=outH、sensorH=outW（4:3 → 3:4）。
+                // 与 CallVideoEngine 的 SensorW/SensorH 一致；提升采集分辨率才能真正消除马赛克。
+                _cameraTex.SetDefaultBufferSize(_outH, _outW);
                 _cameraTex.SetOnFrameAvailableListener(this, handler);
 
                 Android.Util.Log.Info("CamGL", "初始化成功 旋转=" + _angleDegrees + "° 输出=" + _outW + "x" + _outH +
-                    " 同源预览=" + (_prevWindow != null ? "是" : "否"));
+                    " sensor=" + _outH + "x" + _outW + " 同源预览=" + (_prevWindow != null ? "是" : "否"));
                 return true;
             }
             catch (Exception ex)

@@ -118,11 +118,13 @@ namespace AhoChatA
     public sealed class CallVideoSender : IDisposable
     {
         // 发送端直接编码"竖屏正立"帧（所见即所发）：GLES 把 sensor 横躺帧
-        // 640x480 旋转 90° 后渲染进编码器，输出 480x640。3:4 与旋转后源帧
+        // 960x720 旋转 90° 后渲染进编码器，输出 720x960。3:4 与旋转后源帧
         // 比例完全一致——绝不拉伸（之前 480x960 把 3:4 硬拉成 1:2，比例全错）。
         // 同一帧同时渲染到本地小窗，本机所见 = 编码所发 = 对方所见。
-        private const int TargetW = 480, TargetH = 640, Fps = 24, Bitrate = 700000;
-        private const int SensorW = 640, SensorH = 480;   // sensor 原始横躺帧尺寸
+        // 清晰度：分辨率从 480x640 提到 720x960（2.25 倍像素）+ 码率 700k→2.5M，
+        // 消除马赛克；比例仍是 3:4，方向与"所见即所发"逻辑不受影响。
+        private const int TargetW = 720, TargetH = 960, Fps = 24, Bitrate = 2500000;
+        private const int SensorW = 960, SensorH = 720;   // sensor 原始横躺帧尺寸（4:3）
 
         private readonly Context _ctx;
         private readonly string _peerIp;
@@ -199,8 +201,9 @@ namespace AhoChatA
         // 没有起始码，接收端 ExtractCsd 永远抽不到 SPS/PPS，解码器起不来。
         private byte[] _sps, _pps;
 
-        // 自适应码率：收到对端丢包反馈时降码率缓解拥塞，网络恢复后缓慢回升（抗弱网）
-        private int _bitrate = Bitrate, _maxBitrate = Bitrate, _minBitrate = 200000;
+        // 自适应码率：收到对端丢包反馈时温和降码率缓解拥塞，网络恢复后缓慢回升（抗弱网）。
+        // 最低码率抬高到 1Mbps——局域网偶发丢包不该把画质打到马赛克级别。
+        private int _bitrate = Bitrate, _maxBitrate = Bitrate, _minBitrate = 1000000;
         private long _lastLossTs, _lastAdaptTs;
         
         // 带宽估计：支持外部设置目标码率（自适应码率反馈）
@@ -330,7 +333,8 @@ namespace AhoChatA
         public void OnLossFeedback()
         {
             _lastLossTs = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-            int next = (int)(_bitrate * 0.7);
+            // 温和降码率：局域网偶发丢包不该把画质打到马赛克（原来一次降30%，两次就糊了）。
+            int next = (int)(_bitrate * 0.9);
             if (next < _minBitrate) next = _minBitrate;
             if (next != _bitrate)
             {
@@ -411,9 +415,12 @@ namespace AhoChatA
                     fmt.SetInteger(MediaFormat.KeyIFrameInterval, 1);
                     // COLOR_FormatSurface = 0x7F000789（2130708361）；不同绑定版本常量名不一致，直接写值
                     fmt.SetInteger(MediaFormat.KeyColorFormat, 2130708361);
-                    if (variant <= 2) { try { fmt.SetInteger(MediaFormat.KeyProfile, 1); } catch { } }
-                    if (variant <= 1) { try { fmt.SetInteger(MediaFormat.KeyBitrateMode, 2); } catch { } }
-                    if (variant == 0) { try { fmt.SetInteger("low-latency", 1); } catch { } }
+                    // 画质优先：High profile(8) 比 Baseline(1) 压缩效率高一档，同码率更少马赛克；
+                    // BitrateMode VBR(1) 让复杂画面分到更多码率（CBR=2 会把复杂场景压糊）。
+                    // low-latency 会强制 CBR 且牺牲画质，清晰度优先时不再启用。
+                    // 逐级回退：0=High+VBR → 1=High+VBR(无可选键) → 2=High → 3=编码器默认。
+                    if (variant <= 2) { try { fmt.SetInteger(MediaFormat.KeyProfile, 8); } catch { } }
+                    if (variant <= 1) { try { fmt.SetInteger(MediaFormat.KeyBitrateMode, 1); } catch { } }
 
                     enc = MediaCodec.CreateEncoderByType(MediaFormat.MimetypeVideoAvc);
                     enc.Configure(fmt, null, null, MediaCodecConfigFlags.Encode);
@@ -1048,7 +1055,8 @@ namespace AhoChatA
             double loss = 1.0 - (double)_receivedParts / _expectedParts;
             _expectedParts = 0;
             _receivedParts = 0;
-            if (loss > 0.12)   // 丢包率超 12% → 通知对端降码率
+            // 阈值放宽到 20%：UDP 偶发抖动不必立刻牺牲画质（清晰度优先）。
+            if (loss > 0.20)   // 丢包率超 20% → 通知对端降码率
             {
                 try { OnVideoLoss?.Invoke(); } catch { }
             }
