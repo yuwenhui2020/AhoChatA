@@ -69,16 +69,28 @@ namespace AhoChatA
             return send != null && send.Length >= 32 && recv != null && recv.Length >= 32;
         }
 
+        /// <summary>
+        /// HKDF info 绝不能带「本端看到的对端 ID」：A 端用 B_id、B 端用 A_id，
+        /// 即便两把会话密钥互为对称（A.send == B.recv），派生出的密钥也会因 info
+        /// 不同而各算各的——真机现场表现为语音静音、视频全黑（密文全部 AEAD 失败）。
+        /// qaul 会话本身已是 per-peer 隔离（每条 KK 会话只对应一个对端），
+        /// 跨通话/跨用户的绑定由媒体 AAD（双方 ID 字典序拼接）负责，info 用固定域即可。
+        /// </summary>
+        private static void DeriveSessionKey(byte[] seed, string info, out byte[] key)
+        {
+            var prk = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain), seed);
+            key = Hkdf.Expand(prk, Encoding.UTF8.GetBytes(info), 32);
+        }
+
         /// <summary>语音媒体密钥：out=发出方向，in=接收方向。</summary>
         internal static bool AudioKeyFor(QaulCrypto crypto, string peer, out byte[] outKey, out byte[] inKey)
         {
             outKey = null; inKey = null;
             byte[] send, recv;
             if (!SessionKeys(crypto, peer, out send, out recv)) return false;
-            var prk = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain), send);
-            outKey = Hkdf.Expand(prk, Encoding.UTF8.GetBytes(InfoAudio + "|" + peer), 32);
-            var prk2 = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain), recv);
-            inKey = Hkdf.Expand(prk2, Encoding.UTF8.GetBytes(InfoAudio + "|" + peer), 32);
+            // info 用固定域（不带 peer）：会话密钥已 per-peer 隔离，带 peer 会破坏两端对称。
+            DeriveSessionKey(send, InfoAudio + "|v2", out outKey);
+            DeriveSessionKey(recv, InfoAudio + "|v2", out inKey);
             return true;
         }
 
@@ -88,10 +100,8 @@ namespace AhoChatA
             outKey = null; inKey = null;
             byte[] send, recv;
             if (!SessionKeys(crypto, peer, out send, out recv)) return false;
-            var prk = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain), send);
-            outKey = Hkdf.Expand(prk, Encoding.UTF8.GetBytes(InfoVideo + "|" + peer), 32);
-            var prk2 = Hkdf.Extract(Encoding.UTF8.GetBytes(Domain), recv);
-            inKey = Hkdf.Expand(prk2, Encoding.UTF8.GetBytes(InfoVideo + "|" + peer), 32);
+            DeriveSessionKey(send, InfoVideo + "|v2", out outKey);
+            DeriveSessionKey(recv, InfoVideo + "|v2", out inKey);
             return true;
         }
 
