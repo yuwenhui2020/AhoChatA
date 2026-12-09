@@ -184,9 +184,13 @@ namespace AhoChatA
         private void UpdateDisplayRotation()
         {
             int device = ReadDeviceRotation();
-            _displayRotation = _front
+            int baseRot = _front
                 ? (_sensorOrientation + device) % 360
                 : (_sensorOrientation - device + 360) % 360;
+            // 真机校准：用户期望的正立方向 = Camera2 官方公式结果再顺时针 +90°。
+            // 实测 USB(前置 sensor270) 官方公式给 270°（灯罩尖端朝上），用户要求尖端朝右，
+            // 即 0° = 270+90。两端统一 +90 才能保持"所见即所发"一致。
+            _displayRotation = (baseRot + 90) % 360;
         }
 
         // 编码器输出里的 SPS/PPS（已统一成 Annex-B，带 00 00 00 01 起始码）。

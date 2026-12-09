@@ -130,6 +130,9 @@ namespace AhoChatA
         private volatile bool _alive = true;
         private int _pattern;              // 0=正常纹理；1/2=校准图案（见 FragmentShader）
         private bool _diagLogged;          // STMatrix 只打印一次
+        private int _angleOverride = -999; // 真实画面角度校准：/sdcard/ahochat_angle，默认-999不覆盖
+        private int _currentAngle;         // 本帧实际使用的角度
+        private int _lastLoggedAngle = -1000;
 
         // 校准开关：/sdcard/ahochat_pattern 内容 0/1/2，实时读取无需重编译。
         private static int ReadPattern()
@@ -141,6 +144,18 @@ namespace AhoChatA
             }
             catch { }
             return 0;
+        }
+
+        // 真实画面角度校准：/sdcard/ahochat_angle 内容 0/90/180/270；无文件返回 -999（用正常显示旋转）。
+        private static int ReadAngleOverride()
+        {
+            try
+            {
+                string s = System.IO.File.ReadAllText("/sdcard/ahochat_angle").Trim();
+                int v; if (int.TryParse(s, out v)) return v;
+            }
+            catch { }
+            return -999;
         }
 
         public SurfaceTexture CameraTexture { get { return _cameraTex; } }
@@ -300,6 +315,15 @@ namespace AhoChatA
                 _cameraTex.UpdateTexImage();
                 _cameraTex.GetTransformMatrix(_stMatrix);
 
+                // 真实画面角度校准：每帧读一次，切换角度无需重编译；正常通话无此文件则不影响。
+                _angleOverride = ReadAngleOverride();
+                _currentAngle = _angleOverride >= 0 ? _angleOverride : _angleDegrees;
+                if (_currentAngle != _lastLoggedAngle)
+                {
+                    _lastLoggedAngle = _currentAngle;
+                    Android.Util.Log.Info("CamGL", "ANGLE now=" + _currentAngle + " override=" + _angleOverride);
+                }
+
                 if (!_diagLogged)
                 {
                     _diagLogged = true;
@@ -353,7 +377,7 @@ namespace AhoChatA
         {
             GLES20.GlUseProgram(_program);
             GLES20.GlUniformMatrix4fv(_stHandle, 1, false, _stMatrix, 0);
-            GLES20.GlUniform1f(_angleHandle, (float)(_angleDegrees * Math.PI / 180.0));
+            GLES20.GlUniform1f(_angleHandle, (float)(_currentAngle * Math.PI / 180.0));
             GLES20.GlUniform1i(_samplerHandle, 0);
             GLES20.GlUniform1f(_mirrorHandle, mirror ? 1f : 0f);
             GLES20.GlUniform1i(_patternHandle, _pattern);
