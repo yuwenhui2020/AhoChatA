@@ -232,6 +232,8 @@ namespace AhoChatA
 
         public int Width { get { return _w; } }
         public int Height { get { return _h; } }
+        /// <summary>供通话内屏幕共享复用同一 UDP 通道与对端地址。</summary>
+        internal UdpClient Udp { get { return _udp; } }
 
         /// <summary>本地预览用的 SurfaceTexture（由 CallActivity 的 TextureView 提供）。</summary>
         public void AttachPreview(SurfaceTexture tex) { _previewTex = tex; }
@@ -904,6 +906,12 @@ namespace AhoChatA
         /// <summary>连续丢帧、需要请对端立刻补一个关键帧（IDR）时触发。</summary>
         public event Action OnNeedKeyFrame;
 
+        /// <summary>
+        /// 收到非摄像头主流的分片（屏幕共享/多方附加画面）。
+        /// 参数为 (streamId, 解密后的完整 LCV1 分片)，上层按 streamId 交给对应解码通道。
+        /// </summary>
+        public event Action<int, byte[]> OnAuxStream;
+
         /// <summary>解码帧尺寸确定/变化（OutputFormatChanged）时触发，渲染端据此重算 transform。</summary>
         public event Action OnFrameSizeChanged;
 
@@ -1016,8 +1024,16 @@ namespace AhoChatA
                 var plain = seal.Open(data);
                 if (plain == null) return;
 
-                uint fid; int idx, total; bool key; int off, len; int rotation;
-                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len, out rotation)) return;
+                uint fid; int idx, total; bool key; int off, len; int rotation, streamId;
+                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len, out rotation, out streamId)) return;
+
+                // 多路复用：非摄像头主流的分片（屏幕共享 / 多方附加画面）转发给上层
+                // 按 streamId 分发到独立解码通道；主画面(streamId=0)继续走下面原流程，零回归。
+                if (streamId != CallVideoProtocol.StreamCamera)
+                {
+                    try { OnAuxStream?.Invoke(streamId, plain); } catch { }
+                    return;
+                }
 
                 // 旋转角变化时通知渲染端（只在变化时触发，避免每帧刷 UI）
                 int rotationDeg = rotation * 90;

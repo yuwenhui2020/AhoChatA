@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -23,10 +24,20 @@ namespace AhoChatA
     {
         private const int ReqMic = 7401;
         private const int ReqCamera = 7402;
+        private const int ReqScreenShare = 7403;
 
         private VoiceCallManager _call;
-        private TextureView _remote, _local;
+        private TextureView _remote, _local, _screen;
+        private View _screenBox;
+        private TextView _screenLabel;
+        private Surface _screenSurface;
+        private bool _screenSurfaceReady;
+        // 多画面：true=把某路画面最大化；最大化目标用 _maximized ("camera"/"screen")
+        private string _maximized = "camera";
         private View _placeholder, _localBox, _incomingBar, _buttons;
+        private FrameLayout _shareBtn;
+        private TextView _inviteBtn;
+        private IconView _icShare;
         private TextView _peer, _note, _title, _timer;
         private FrameLayout _avatar;
         private FrameLayout _mute, _speaker, _switch, _hangup, _accept, _reject;
@@ -63,6 +74,12 @@ namespace AhoChatA
 
             _remote = FindViewById<TextureView>(Resource.Id.callRemote);
             _local = FindViewById<TextureView>(Resource.Id.callLocal);
+            _screen = FindViewById<TextureView>(Resource.Id.callScreen);
+            _screenBox = FindViewById(Resource.Id.callScreenBox);
+            _screenLabel = FindViewById<TextView>(Resource.Id.callScreenLabel);
+            _shareBtn = FindViewById<FrameLayout>(Resource.Id.callShare);
+            _inviteBtn = FindViewById<TextView>(Resource.Id.callInvite);
+            if (_inviteBtn != null) _inviteBtn.Text = L10n.T("邀请加入");
             _placeholder = FindViewById(Resource.Id.callPlaceholder);
             _localBox = FindViewById(Resource.Id.callLocalBox);
             _incomingBar = FindViewById(Resource.Id.callIncomingBar);
@@ -87,6 +104,7 @@ namespace AhoChatA
             _icMute = AddIcon(_mute, IconKind.Mic);
             _icSpeaker = AddIcon(_speaker, IconKind.Speaker);
             _icSwitch = AddIcon(_switch, IconKind.Rotate);
+            _icShare = AddIcon(_shareBtn, IconKind.Screen);
             _icHangup = AddIcon(_hangup, IconKind.Phone);
             _icAccept = AddIcon(_accept, IconKind.Phone);
             _icReject = AddIcon(_reject, IconKind.Phone);
@@ -111,6 +129,88 @@ namespace AhoChatA
                 },
                 (w, h) => ApplyLocalRotation(),
                 null);
+
+            // 屏幕共享 tile：surface 就绪后交给辅助解码通道
+            _screen.SurfaceTextureListener = new TexListener(
+                (tex, w, h) =>
+                {
+                    _screenSurface = new Surface(tex);
+                    _screenSurfaceReady = true;
+                    ApplyScreenTransform();
+                    _call?.AttachScreenSurface(_screenSurface);
+                },
+                (w, h) => ApplyScreenTransform(),
+                () => { try { _screenSurface?.Release(); } catch { } _screenSurface = null; _screenSurfaceReady = false; });
+
+            // 点击 tile 放大：点屏幕 tile → 最大化屏幕；点摄像头画面 → 最大化摄像头
+            _screenBox.Click += (s, e) => Maximize("screen");
+            _remote.Click += (s, e) => Maximize("camera");
+            // 左右滑切换最大化画面
+            AttachSwipe(_remote);
+            AttachSwipe(_screenBox);
+
+            // 共享屏幕按钮：请求 MediaProjection 授权（结果在 OnActivityResult 处理）
+            _shareBtn.Click += (s, e) =>
+            {
+                var snap = _call?.Snapshot;
+                if (snap == null || snap.Mode != CallMode.Video || snap.Phase != CallPhase.Active)
+                {
+                    L10n.Toast(this, L10n.T("请先接通视频通话"), ToastLength.Short).Show();
+                    return;
+                }
+                if (_call.IsScreenSharing)
+                {
+                    _call.StopScreenShare(true);
+                    UpdateShareIcon(false);
+                    return;
+                }
+                try
+                {
+                    var mgr = (Android.Media.Projection.MediaProjectionManager)GetSystemService(Context.MediaProjectionService);
+                    StartActivityForResult(mgr.CreateScreenCaptureIntent(), ReqScreenShare);
+                }
+                catch (Exception ex) { L10n.Toast(this, L10n.T("无法请求屏幕共享：") + ex.Message, ToastLength.Short).Show(); }
+            };
+
+            // 邀请他人加入当前通话：列出在线设备，选择后发加入邀请
+            if (_inviteBtn != null) _inviteBtn.Click += (s, e) =>
+            {
+                var snap = _call?.Snapshot;
+                if (snap == null || snap.Phase != CallPhase.Active || snap.Mode != CallMode.Video)
+                {
+                    L10n.Toast(this, L10n.T("请先接通视频通话"), ToastLength.Short).Show();
+                    return;
+                }
+                var bridge = MchatBridge.Current;
+                var peers = bridge != null ? bridge.OnlinePeers() : null;
+                if (peers == null || peers.Count == 0)
+                {
+                    L10n.Toast(this, L10n.T("当前没有在线的其它设备"), ToastLength.Short).Show();
+                    return;
+                }
+                var items = new List<string>();
+                var ids = new List<string>();
+                foreach (var p in peers)
+                {
+                    string id = p.ContainsKey("id") ? p["id"].ToString() : "";
+                    if (string.IsNullOrEmpty(id) || id == snap.PeerId) continue;
+                    bool already = false;
+                    foreach (var ep in snap.Participants) if (ep.PeerId == id) { already = true; break; }
+                    if (already) continue;
+                    string name = p.ContainsKey("name") ? p["name"].ToString() : id;
+                    items.Add(name);
+                    ids.Add(id);
+                }
+                if (items.Count == 0)
+                {
+                    L10n.Toast(this, L10n.T("没有可邀请的设备"), ToastLength.Short).Show();
+                    return;
+                }
+                L10n.Dialog(this)
+                    .SetTitle(L10n.T("邀请加入通话"))
+                    .SetItems(items.ToArray(), (d, a) => { int k = a.Which; if (k >= 0 && k < ids.Count) _call?.InviteParticipant(ids[k], items[k]); })
+                    .Show();
+            };
 
             _hangup.SetBackgroundResource(Resource.Drawable.call_btn_danger);
             _reject.SetBackgroundResource(Resource.Drawable.call_btn_danger);
@@ -169,8 +269,31 @@ namespace AhoChatA
             try { CallVideoFloatService.Hide(this); } catch { }
             Bind();
             if (_remoteSurface != null) _call?.AttachRemoteSurface(_remoteSurface);
+            if (_screenSurfaceReady && _screenSurface != null) _call?.AttachScreenSurface(_screenSurface);
             if (_localTexture != null && CheckSelfPermission(Android.Manifest.Permission.Camera) == Permission.Granted)
                 _call?.AttachLocalPreview(_localTexture);
+        }
+
+        protected override void OnActivityResult(int requestCode, Result resultCode, Intent data)
+        {
+            base.OnActivityResult(requestCode, resultCode, data);
+            if (requestCode != ReqScreenShare || _call == null) return;
+            if (resultCode != Result.Ok || data == null)
+            {
+                L10n.Toast(this, L10n.T("屏幕共享授权已取消"), ToastLength.Short).Show();
+                return;
+            }
+            try
+            {
+                var mgr = (Android.Media.Projection.MediaProjectionManager)GetSystemService(Context.MediaProjectionService);
+                var projection = mgr.GetMediaProjection((int)resultCode, data);
+                bool ok = _call.StartScreenShare(projection);
+                UpdateShareIcon(ok);
+            }
+            catch (Exception ex)
+            {
+                L10n.Toast(this, L10n.T("屏幕共享启动失败：") + ex.Message, ToastLength.Short).Show();
+            }
         }
 
         private void Bind()
@@ -274,6 +397,11 @@ namespace AhoChatA
             _placeholder.Visibility = (s.Phase == CallPhase.Active && video) ? ViewStates.Gone : ViewStates.Visible;
             _localBox.Visibility = (s.Phase == CallPhase.Active && video) ? ViewStates.Visible : ViewStates.Gone;
             _switch.Visibility = video ? ViewStates.Visible : ViewStates.Gone;
+            _shareBtn.Visibility = video ? ViewStates.Visible : ViewStates.Gone;
+
+            // 屏幕共享 tile：对端正在共享时才显示；两路画面按网格布局 + 点击/滑动切换最大化
+            bool hasScreen = video && s.Phase == CallPhase.Active && _call.IsPeerScreenSharing;
+            ApplyGridLayout(hasScreen);
 
             bool incoming = s.Phase == CallPhase.Ringing;
             ShowIncoming(incoming);
@@ -487,6 +615,109 @@ namespace AhoChatA
             if (_localRotation == 0 && _local.Width > 0) return;
             _localRotation = 0;
             _local.SetTransform(new Matrix());
+        }
+
+        /* ================= 多画面网格（摄像头 + 屏幕共享） ================= */
+
+        /// <summary>
+        /// 按当前画面数量布局：无共享 → 摄像头全屏；有共享 → 两宫格，
+        /// 其中 _maximized 指定的一路占 75%，另一路占 25%（点小窗可放大它）。
+        /// 用布局权重而非改 TextureView 尺寸，TextureView 内容始终由 transform 等比 contain。
+        /// </summary>
+        private void ApplyGridLayout(bool hasScreen)
+        {
+            if (_screenBox == null || _remote == null) return;
+            if (!hasScreen)
+            {
+                _screenBox.Visibility = ViewStates.Gone;
+                _remote.Visibility = ViewStates.Visible;
+                var rp = _remote.LayoutParameters as FrameLayout.LayoutParams;
+                if (rp != null)
+                {
+                    rp.Width = FrameLayout.LayoutParams.MatchParent;
+                    rp.Height = FrameLayout.LayoutParams.MatchParent;
+                    rp.Gravity = GravityFlags.Fill;
+                    _remote.LayoutParameters = rp;
+                }
+                return;
+            }
+
+            _screenBox.Visibility = ViewStates.Visible;
+            _screenLabel.Text = L10n.T("屏幕共享");
+            bool camBig = _maximized != "screen";
+            // 上下分屏：最大化的一路占 3/4 高，另一路占 1/4。
+            // 父容器是根 FrameLayout（权重无效），按可用高度直接算像素切分。
+            int camH = camBig ? 3 : 1;
+            int h = _remote.Parent is View ? ((View)_remote.Parent).Height : 0;
+            if (h <= 0) h = Resources.DisplayMetrics.HeightPixels;
+            int camPx = (int)(h * camH / 4f), scrPx = h - camPx;
+            _remote.LayoutParameters = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MatchParent, camPx)
+            { Gravity = GravityFlags.Top };
+            _screenBox.LayoutParameters = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MatchParent, scrPx)
+            { Gravity = GravityFlags.Bottom };
+            _remote.Visibility = ViewStates.Visible;
+            // 布局变化后重算两路 transform
+            _remote.Post(() => { ApplyRemoteRotation(); ApplyScreenTransform(); });
+        }
+
+        private void Maximize(string which)
+        {
+            if (_maximized == which) return;
+            _maximized = which;
+            var snap = _call?.Snapshot;
+            bool hasScreen = snap != null && _call.IsPeerScreenSharing;
+            ApplyGridLayout(hasScreen);
+        }
+
+        private void ApplyScreenTransform()
+        {
+            if (_screen == null || _screen.Width <= 0 || _screen.Height <= 0) return;
+            int fw = _call == null ? 0 : _call.ScreenFrameWidth;
+            int fh = _call == null ? 0 : _call.ScreenFrameHeight;
+            ApplyVideoTransform(_screen, 0, false, fw, fh);
+        }
+
+        /// <summary>给画面 tile 绑定左右滑手势：左滑→最大化下一路，右滑→上一路。</summary>
+        private void AttachSwipe(View tile)
+        {
+            if (tile == null) return;
+            float downX = 0, downY = 0;
+            tile.SetOnTouchListener(new TouchListener((e) =>
+            {
+                switch (e.Action)
+                {
+                    case MotionEventActions.Down:
+                        downX = e.RawX; downY = e.RawY;
+                        return false;   // 不吞掉，让 Click 仍然生效
+                    case MotionEventActions.Up:
+                        float dx = e.RawX - downX, dy = e.RawY - downY;
+                        if (Math.Abs(dx) > 60 && Math.Abs(dx) > Math.Abs(dy) * 1.5f)
+                        {
+                            // 左右滑：在"摄像头 / 屏幕共享"之间切换最大化
+                            var snap = _call?.Snapshot;
+                            if (snap != null && _call.IsPeerScreenSharing)
+                                Maximize(_maximized == "camera" ? "screen" : "camera");
+                            return true;
+                        }
+                        return false;
+                }
+                return false;
+            }));
+        }
+
+        private void UpdateShareIcon(bool sharing)
+        {
+            if (_icShare == null) return;
+            _icShare.IconColor = sharing ? unchecked((int)0xFF4CAF50) : unchecked((int)0xFFFFFFFF);
+            _icShare.Invalidate();
+        }
+
+        /// <summary>轻量触摸监听：把 MotionEvent 交给委托，返回值由委托决定。</summary>
+        private sealed class TouchListener : Java.Lang.Object, View.IOnTouchListener
+        {
+            private readonly Func<MotionEvent, bool> _fn;
+            public TouchListener(Func<MotionEvent, bool> fn) { _fn = fn; }
+            public bool OnTouch(View v, MotionEvent e) { return _fn != null && _fn(e); }
         }
 
         /// <summary>把 TextureView 的三个回调拆成三个委托，省得为两个视图写两个类。</summary>

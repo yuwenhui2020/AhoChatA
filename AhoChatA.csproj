@@ -117,6 +117,8 @@
     <Compile Include="CallVideoEngine.cs" />
     <Compile Include="CameraGlRenderer.cs" />
     <Compile Include="CallVideoFloatService.cs" />
+    <Compile Include="CallVideoAux.cs" />
+    <Compile Include="CallScreenSender.cs" />
     <Compile Include="CallActivity.cs" />
     <Compile Include="ChannelSettingsActivity.cs" />
     <Compile Include="IconView.cs" />

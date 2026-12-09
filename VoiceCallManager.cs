@@ -27,6 +27,16 @@ namespace AhoChatA
     /// <summary>通话阶段。</summary>
     public enum CallPhase { Idle, Dialing, Ringing, Active }
 
+    /// <summary>通话中的一名参与者（主讲人之外的附加成员）。</summary>
+    public sealed class CallParticipant
+    {
+        public string PeerId;
+        public string Name;
+        public string Ip;
+        public int StreamId;         //  allotted video streamId (>=2)
+        public bool VideoEnabled;
+    }
+
     /// <summary>给界面用的一份只读快照（每次状态变化都是新对象，避免跨线程读写竞态）。</summary>
     public sealed class CallSnapshot
     {
@@ -41,6 +51,9 @@ namespace AhoChatA
         public bool FromMe;          // 是否本端发起
         public int ElapsedSec;       // 通话时长
         public string RouteText = "";  // 到对端的消息路径（经 N 跳 + 每跳 id/ip）
+        // 多方：附加参与者（不含主 PeerId）。单聊时为空。
+        public System.Collections.Generic.List<CallParticipant> Participants =
+            new System.Collections.Generic.List<CallParticipant>();
     }
 
     /// <summary>
@@ -115,6 +128,18 @@ namespace AhoChatA
         private SurfaceTexture _localPreview;
         private Surface _remoteSurface;
         private bool _videoStarted;
+
+        // 屏幕共享（通话内第二路流，streamId=1）
+        private CallScreenSender _screenTx;
+        private CallVideoAuxReceiver _screenRx;
+        private Android.Media.Projection.MediaProjection _screenProjection;
+        private bool _screenSharing;       // 本机是否正在共享屏幕
+        private bool _peerScreenSharing;   // 对端是否正在共享屏幕
+
+        // 多方 participants：按 streamId 索引的解码通道（主 peer 与屏幕共享不在此列）。
+        private readonly System.Collections.Generic.Dictionary<int, CallVideoAuxReceiver> _participantRx =
+            new System.Collections.Generic.Dictionary<int, CallVideoAuxReceiver>();
+        private int _nextStreamId = 2;   // 0=摄像头主路，1=屏幕共享，2+ 分配给附加参与者
 
         // 通话期间持有部分 WakeLock：防止息屏后 CPU 休眠导致摄像头采集/编码线程停摆。
         // 屏幕仍可正常熄灭（PARTIAL_WAKE_LOCK 只锁 CPU，不锁屏幕），不额外耗电亮屏。
@@ -204,6 +229,41 @@ namespace AhoChatA
             Emit();
             SendSignal("call-invite", targetPeerId);
             StartTimeout();
+        }
+
+        /// <summary>
+        /// 通话中邀请第三人加入：给他发一条"加入现有通话"信令，带上主持人地址。
+        /// 对方接受后以独立 streamId 加入网格。返回 false 表示当前不可邀请。
+        /// </summary>
+        public bool InviteParticipant(string peerId, string name)
+        {
+            CallSnapshot s;
+            lock (_lock) s = _snap;
+            if (s.Phase != CallPhase.Active || s.Mode != CallMode.Video)
+            {
+                Toast(L10n.T("请先接通视频通话"));
+                return false;
+            }
+            if (string.IsNullOrEmpty(peerId) || peerId == s.PeerId) { Toast(L10n.T("无效的参与者")); return false; }
+            lock (_lock)
+                foreach (var p in s.Participants)
+                    if (p.PeerId == peerId) { Toast(L10n.T("该成员已在通话中")); return false; }
+
+            SendSignal("call-join-invite", peerId, new Dictionary<string, object>
+            {
+                ["hostId"] = s.PeerId,
+                ["hostIp"] = s.PeerIp ?? ""
+            });
+            Toast(L10n.T("已邀请 ") + (name ?? peerId));
+            return true;
+        }
+
+        /// <summary>给指定参与者（streamId）绑定渲染 Surface。</summary>
+        public void AttachParticipantSurface(int streamId, Surface surface)
+        {
+            CallVideoAuxReceiver prx;
+            lock (_participantRx) _participantRx.TryGetValue(streamId, out prx);
+            if (prx != null) prx.AttachSurface(surface);
         }
 
         public void Accept()
@@ -384,6 +444,90 @@ namespace AhoChatA
             TryStartVideo();
         }
 
+        /// <summary>对端屏幕共享画面的 Surface（网格里的"屏幕共享 tile"）。</summary>
+        public void AttachScreenSurface(Surface surface)
+        {
+            if (_screenRx != null) _screenRx.AttachSurface(surface);
+        }
+
+        public bool IsScreenSharing { get { return _screenSharing; } }
+        public bool IsPeerScreenSharing { get { return _peerScreenSharing; } }
+        public int ScreenFrameWidth { get { return _screenRx == null ? 0 : _screenRx.FrameWidth; } }
+        public int ScreenFrameHeight { get { return _screenRx == null ? 0 : _screenRx.FrameHeight; } }
+
+        /// <summary>
+        /// 开始把本机屏幕作为第二路流共享给对端。projection 由 CallActivity 前台授权后取得。
+        /// 复用摄像头视频的 UDP 通道与 E2EE 密钥，对端按 streamId=1 解码显示。
+        /// </summary>
+        public bool StartScreenShare(Android.Media.Projection.MediaProjection projection)
+        {
+            if (projection == null) { Toast(L10n.T("屏幕共享授权失败")); return false; }
+            CallSnapshot s;
+            lock (_lock) s = _snap;
+            if (s.Phase != CallPhase.Active || s.Mode != CallMode.Video || string.IsNullOrEmpty(s.PeerIp))
+            {
+                Toast(L10n.T("请先接通视频通话再共享屏幕"));
+                return false;
+            }
+            byte[] vout, vin;
+            if (!_bridge.CallMediaKeys(s.PeerId, true, out vout, out vin) || vout == null || vin == null)
+            {
+                Toast(L10n.T("无法建立加密屏幕共享：安全会话尚未就绪"));
+                return false;
+            }
+            byte[] videoKey = CombineCallKeys(vout, vin);
+            string me = "";
+            try { me = _bridge != null ? (_bridge.SelfId ?? "") : ""; } catch { }
+            string binding = string.CompareOrdinal(me, s.PeerId) <= 0 ? me + "|" + s.PeerId : s.PeerId + "|" + me;
+
+            try
+            {
+                StopScreenShare(false);
+                _screenProjection = projection;
+                // 复用摄像头发送端的 UDP socket（同一端口发往对端），没有则用视频密钥新建。
+                var udp = _vtx != null ? _vtx.Udp : null;
+                var ep = new IPEndPoint(System.Net.IPAddress.Parse(s.PeerIp), VideoPort);
+                Action<byte[]> relay = null;
+                var relayObj = MediaRelay;
+                if (relayObj != null)
+                    relay = wire => { try { relayObj.Sender?.Invoke(s.PeerId, CallMediaRelay.MediaVideo, wire); } catch { } };
+
+                _screenTx = new CallScreenSender(_ctx, projection, udp, ep, videoKey, binding, relay);
+                _screenTx.OnError += msg => new Handler(Looper.MainLooper).Post(() => Toast(msg));
+                if (!_screenTx.Start())
+                {
+                    StopScreenShare(false);
+                    return false;
+                }
+                _screenSharing = true;
+                SendSignal("call-screen-start", s.PeerId);
+                Log.Info("Call", "已开启通话内屏幕共享 → " + s.PeerIp);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Call", "开启屏幕共享失败：" + ex.Message);
+                Toast(L10n.T("开启屏幕共享失败：") + ex.Message);
+                StopScreenShare(false);
+                return false;
+            }
+        }
+
+        public void StopScreenShare(bool notifyPeer = true)
+        {
+            try { _screenTx?.Dispose(); } catch { }
+            _screenTx = null;
+            try { _screenProjection?.Stop(); } catch { }
+            _screenProjection = null;
+            if (_screenSharing && notifyPeer)
+            {
+                string pid;
+                lock (_lock) pid = _snap.PeerId;
+                if (!string.IsNullOrEmpty(pid)) SendSignal("call-screen-stop", pid);
+            }
+            _screenSharing = false;
+        }
+
         /// <summary>本端预览与对端画面都就绪、且通话已接通、且是视频通话时才真正开流。</summary>
         public void TryStartVideo()
         {
@@ -447,8 +591,37 @@ namespace AhoChatA
                         lock (_lock) pid = _snap.PeerId;
                         if (!string.IsNullOrEmpty(pid)) SendSignal("call-video-loss", pid);
                     };
+                    // 辅助流（streamId=1 屏幕共享 / 多方附加画面）转发给独立解码通道。
+                    // 主摄像头链路不受影响，附加通道各自组帧解码。
+                    _vrx.OnAuxStream += (streamId, plain) =>
+                    {
+                        if (streamId == CallVideoProtocol.StreamScreen && _screenRx != null)
+                        {
+                            try { _screenRx.Feed(plain); } catch { }
+                            return;
+                        }
+                        // 多方：streamId>=2 的按 id 找对应 participant 解码通道
+                        if (streamId >= 2)
+                        {
+                            CallVideoAuxReceiver prx;
+                            lock (_participantRx)
+                                _participantRx.TryGetValue(streamId, out prx);
+                            if (prx != null) { try { prx.Feed(plain); } catch { } }
+                        }
+                    };
                     if (_remoteSurface != null) _vrx.AttachSurface(_remoteSurface);
                     _vrx.Start();
+                    // 屏幕共享解码通道按对端是否共享按需创建；这里先建好待命（无 surface 时不出帧）。
+                    if (_screenRx == null)
+                    {
+                        _screenRx = new CallVideoAuxReceiver(CallVideoProtocol.StreamScreen);
+                        _screenRx.OnNeedKeyFrame += () =>
+                        {
+                            string pid;
+                            lock (_lock) pid = _snap.PeerId;
+                            if (!string.IsNullOrEmpty(pid)) SendSignal("call-video-key", pid);
+                        };
+                    }
                 }
                 if (_vtx == null && _localPreview != null)
                 {
@@ -506,12 +679,22 @@ namespace AhoChatA
         {
             _videoStarted = false;
             ReleaseWakeLock();
+            StopScreenShare(false);
+            try { _screenRx?.Dispose(); } catch { }
+            _screenRx = null;
+            lock (_participantRx)
+            {
+                foreach (var kv in _participantRx) { try { kv.Value.Dispose(); } catch { } }
+                _participantRx.Clear();
+            }
+            _nextStreamId = 2;
             try { _vtx?.Dispose(); } catch { }
             _vtx = null;
             try { _vrx?.Dispose(); } catch { }
             _vrx = null;
             _localPreview = null;
             _remoteSurface = null;
+            _peerScreenSharing = false;
         }
 
         /// <summary>软重连：通话状态不变，仅重建音视频媒体链路（meshenger 式重连）。</summary>
@@ -645,6 +828,52 @@ namespace AhoChatA
                     // 记录丢包事件用于带宽估计
                     _lastLossFeedback = Android.OS.SystemClock.ElapsedRealtime();
                     UpdateBandwidthEstimate(true, lossRate); // 收到丢包反馈，降低带宽估计
+                    return true;
+
+                // 通话中被邀请加入：走标准来电流程（接听后与邀请方建立视频通话，
+                // 作为新 participant 加入网格）。复用现有 Ringing→Accept 链路，零回归。
+                case "call-join-invite":
+                    if (s.Phase == CallPhase.Idle)
+                    {
+                        bool video = true;   // 加入通话默认视频
+                        lock (_lock)
+                        {
+                            _snap = new CallSnapshot
+                            {
+                                Phase = CallPhase.Ringing,
+                                Mode = CallMode.Video,
+                                PeerId = fromPeerId,
+                                PeerName = (fromName ?? fromPeerId) + L10n.T(" · 邀请你加入通话"),
+                                PeerIp = fromIp,
+                                FromMe = false,
+                                Note = L10n.T("邀请你加入通话"),
+                                Speaker = true
+                            };
+                        }
+                        Emit();
+                        NotifyIncoming();
+                    }
+                    else if (s.Phase == CallPhase.Active || s.Phase == CallPhase.Dialing || s.Phase == CallPhase.Ringing)
+                        SendSignal("call-busy", fromPeerId);
+                    return true;
+
+                // 对端开始/停止屏幕共享：本端网格显示/隐藏"屏幕共享 tile"
+                case "call-screen-start":
+                    if (s.Phase == CallPhase.Active && fromPeerId == s.PeerId)
+                    {
+                        _peerScreenSharing = true;
+                        Emit();   // 通知界面显示屏幕共享画面
+                        // 请对端立刻补关键帧，辅助解码通道才能尽快出首帧
+                        SendSignal("call-video-key", fromPeerId);
+                    }
+                    return true;
+
+                case "call-screen-stop":
+                    if (s.Phase == CallPhase.Active && fromPeerId == s.PeerId)
+                    {
+                        _peerScreenSharing = false;
+                        Emit();
+                    }
                     return true;
 
                 // 对端发起软重连：通话状态不变，仅重建本端媒体链路
