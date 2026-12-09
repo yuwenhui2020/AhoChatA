@@ -306,20 +306,45 @@ namespace AhoChatA
 
         private void StartEncoder()
         {
-            var fmt = MediaFormat.CreateVideoFormat(MediaFormat.MimetypeVideoAvc, _w, _h);
-            fmt.SetInteger(MediaFormat.KeyBitRate, _bitrate);
-            fmt.SetInteger(MediaFormat.KeyFrameRate, Fps);
-            fmt.SetInteger(MediaFormat.KeyIFrameInterval, 1);
-            // COLOR_FormatSurface = 0x7F000789（2130708361）；不同绑定版本常量名不一致，直接写值
-            fmt.SetInteger(MediaFormat.KeyColorFormat, 2130708361);
-            try { fmt.SetInteger(MediaFormat.KeyProfile, 1); } catch { }        // Baseline：手机解码兼容性最好
-            try { fmt.SetInteger(MediaFormat.KeyBitrateMode, 2); } catch { }    // CBR
-            try { fmt.SetInteger("low-latency", 1); } catch { }
+            // 不同 SoC 的 AVC 编码器对可选项容忍度差异很大：
+            //  · MTK（Xiaomi 12）要求 createInputSurface 必须在 start 之前；
+            //  · 高通（Redmi K20）对 low-latency / CBR / Baseline 组合可能直接
+            //    configure 抛 0x80001001。
+            // 因此按“完整参数 → 逐项删可选项”的顺序尝试，谁先成功用谁。
+            Exception lastError = null;
+            for (int variant = 0; variant < 4 && _enc == null; variant++)
+            {
+                MediaCodec enc = null;
+                try
+                {
+                    var fmt = MediaFormat.CreateVideoFormat(MediaFormat.MimetypeVideoAvc, _w, _h);
+                    fmt.SetInteger(MediaFormat.KeyBitRate, _bitrate);
+                    fmt.SetInteger(MediaFormat.KeyFrameRate, Fps);
+                    fmt.SetInteger(MediaFormat.KeyIFrameInterval, 1);
+                    // COLOR_FormatSurface = 0x7F000789（2130708361）；不同绑定版本常量名不一致，直接写值
+                    fmt.SetInteger(MediaFormat.KeyColorFormat, 2130708361);
+                    if (variant <= 2) { try { fmt.SetInteger(MediaFormat.KeyProfile, 1); } catch { } }
+                    if (variant <= 1) { try { fmt.SetInteger(MediaFormat.KeyBitrateMode, 2); } catch { } }
+                    if (variant == 0) { try { fmt.SetInteger("low-latency", 1); } catch { } }
 
-            _enc = MediaCodec.CreateEncoderByType(MediaFormat.MimetypeVideoAvc);
-            _enc.Configure(fmt, null, null, MediaCodecConfigFlags.Encode);
-            _enc.Start();
-            _encSurface = _enc.CreateInputSurface();
+                    enc = MediaCodec.CreateEncoderByType(MediaFormat.MimetypeVideoAvc);
+                    enc.Configure(fmt, null, null, MediaCodecConfigFlags.Encode);
+                    // createInputSurface 必须在 start 之前调用，否则 MTK 平台会抛
+                    // IllegalStateException，本端摄像头拿不到输入 Surface。
+                    var surface = enc.CreateInputSurface();
+                    enc.Start();
+                    _enc = enc;
+                    _encSurface = surface;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    try { enc?.Release(); } catch { }
+                    enc = null;
+                }
+            }
+            if (_enc == null)
+                throw lastError ?? new Exception("无法创建 AVC 编码器");
 
             _drain = new Thread(DrainLoop) { IsBackground = true, Name = "call-video-tx" };
             _drain.Start();

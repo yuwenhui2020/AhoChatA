@@ -92,7 +92,8 @@ namespace AhoChatA
         private const int MinJitterMs = 50;   // 最小缓冲 50ms
 
         // 媒体加密：密钥来自 qaul Noise-KK 已认证会话（不再是公开 ID 派生）
-        private AesGcm _mediaCipher;
+        // Xamarin.Android 的 BCL AesGcm 在部分机型抛 PlatformNotSupportedException，
+        // 这里改用项目自带的纯 C# AesGcmCipher，_mediaKey 非空即表示密钥就绪。
         private byte[] _mediaKey;      // 32 字节密钥（AES-256-GCM）
         // AAD 绑定通话双方身份，防止把 A 与 B 的语音包原样投给 C 的另一通会话。
         private byte[] _mediaAad;
@@ -848,11 +849,9 @@ namespace AhoChatA
             try { _agc?.Release(); } catch { }
             _agc = null;
 
-            // 清理媒体加密资源
+            // 清理媒体加密资源（AesGcmCipher 为静态无状态实现，无需 Dispose）
             lock (_cryptoLock)
             {
-                _mediaCipher?.Dispose();
-                _mediaCipher = null;
                 _mediaKey = null;
                 _mediaAad = null;
                 _mediaNonce = null;
@@ -987,8 +986,7 @@ private bool InitMediaCrypto()
 {
     lock (_cryptoLock)
     {
-        _mediaCipher?.Dispose();
-        _mediaCipher = null;
+        _mediaKey = null;
         _mediaAad = null;
 
         byte[] outKey, inKey;
@@ -1019,12 +1017,17 @@ private bool InitMediaCrypto()
         _recvBitmap = 0;
         try
         {
-            _mediaCipher = new AesGcm(_mediaKey);
+            // BCL AesGcm 在 Xamarin.Android 上不可用；用项目自带纯 C# 实现做一次
+            // 空包自测，确认加解密通道可用后再允许进入通话。
+            var probe = AesGcmCipher.GcmEncrypt(_mediaKey, new byte[12], new byte[0], _mediaAad);
+            if (AesGcmCipher.GcmDecrypt(_mediaKey, new byte[12], probe, _mediaAad) == null)
+                return false;
             return true;
         }
         catch (Exception ex)
         {
             Log.Error("Call", "媒体加密初始化失败：" + ex.Message);
+            _mediaKey = null;
             return false;
         }
     }
@@ -1034,7 +1037,7 @@ private byte[] EncryptMediaPacket(byte[] plaintext)
 {
     lock (_cryptoLock)
     {
-        if (_mediaCipher == null) return null;   // 无认证密钥时绝不发明文
+        if (_mediaKey == null || _mediaNonce == null) return null;   // 无认证密钥时绝不发明文
         
         var nonce = new byte[12];
         Array.Copy(_mediaNonce, nonce, 12);
@@ -1042,15 +1045,11 @@ private byte[] EncryptMediaPacket(byte[] plaintext)
         // nonce 最后 8 字节用序列号
         BinaryPrimitives.WriteInt64BigEndian(nonce.AsSpan(4), seq);
         
-        var ciphertext = new byte[plaintext.Length + 16]; // 16 字节 tag
-        var tag = new byte[16];
-        _mediaCipher.Encrypt(nonce, plaintext, ciphertext, tag, _mediaAad);
-        
-        // 组合：nonce(12) + ciphertext + tag(16)
-        var result = new byte[12 + ciphertext.Length + 16];
+        // GcmEncrypt 返回 ciphertext||tag(16)，线格式保持不变：nonce(12)+ciphertext+tag
+        var ctTag = AesGcmCipher.GcmEncrypt(_mediaKey, nonce, plaintext, _mediaAad);
+        var result = new byte[12 + ctTag.Length];
         Array.Copy(nonce, 0, result, 0, 12);
-        Array.Copy(ciphertext, 0, result, 12, ciphertext.Length);
-        Array.Copy(tag, 0, result, 12 + ciphertext.Length, 16);
+        Array.Copy(ctTag, 0, result, 12, ctTag.Length);
         return result;
     }
 }
@@ -1059,7 +1058,7 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
 {
     lock (_cryptoLock)
     {
-        if (_mediaCipher == null || cipherPacket.Length < 12 + 16) return null;   // 无认证密钥时绝不退回明文
+        if (_mediaKey == null || cipherPacket.Length < 12 + 16) return null;   // 无认证密钥时绝不退回明文
         
         var nonce = new byte[12];
         Array.Copy(cipherPacket, 0, nonce, 0, 12);
@@ -1078,16 +1077,15 @@ private byte[] DecryptMediaPacket(byte[] cipherPacket)
             if ((_recvBitmap & (1UL << (int)back)) != 0) return null;  // 窗口内已收过
         }
         
-        var ciphertextLen = cipherPacket.Length - 12 - 16;
-        var ciphertext = new byte[ciphertextLen];
-        Array.Copy(cipherPacket, 12, ciphertext, 0, ciphertextLen);
-        var tag = new byte[16];
-        Array.Copy(cipherPacket, 12 + ciphertextLen, tag, 0, 16);
+        var ctTagLen = cipherPacket.Length - 12;
+        var ctTag = new byte[ctTagLen];
+        Array.Copy(cipherPacket, 12, ctTag, 0, ctTagLen);
         
-        var plaintext = new byte[ciphertextLen];
+        byte[] plaintext;
         try
         {
-            _mediaCipher.Decrypt(nonce, ciphertext, tag, plaintext, _mediaAad);
+            plaintext = AesGcmCipher.GcmDecrypt(_mediaKey, nonce, ctTag, _mediaAad);
+            if (plaintext == null) return null;   // tag 校验失败 / 篡改 / 密钥不匹配
             // 认证通过才提交窗口：seq 超过右端就整体左移并置位，落后则按位差置位。
             if (seq > _recvSeq)
             {
