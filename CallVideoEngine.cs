@@ -247,8 +247,9 @@ namespace AhoChatA
                 StartEncoder();
                 // GLES 同源渲染器：sensor 横躺帧旋转成竖屏正立后，同一帧既送编码器，
                 // 也送本地预览 TextureView（见 Init 里的 previewTex），保证所见即所发。
-                // 前置摄像头小窗做镜像；EGL context 与 OnFrameAvailable 同在 MainLooper 线程。
-                _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, _front);
+                // 小窗与编码输出必须完全一致（含不镜像），否则对方看到的会和小窗左右相反。
+                // EGL context 与 OnFrameAvailable 同在 MainLooper 线程。
+                _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, false);
                 if (!_gl.Init(_encSurface, _previewTex, _handler))
                 {
                     Log.Error("CallVideo", "GLES 渲染器初始化失败，退回直连编码");
@@ -288,7 +289,7 @@ namespace AhoChatA
                     {
                         _gl?.Dispose(); _gl = null;
                         _cameraInputSurface?.Release(); _cameraInputSurface = null;
-                        _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, _front);
+                        _gl = new CameraGlRenderer(_displayRotation, TargetW, TargetH, false);
                         if (!_gl.Init(_encSurface, _previewTex, _handler))
                         {
                             Log.Warn("CallVideo", "切换后 GLES 重建失败，退回直连");
