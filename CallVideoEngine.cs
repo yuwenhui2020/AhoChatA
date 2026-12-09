@@ -223,6 +223,26 @@ namespace AhoChatA
         /// <summary>本地预览用的 SurfaceTexture（由 CallActivity 的 TextureView 提供）。</summary>
         public void AttachPreview(SurfaceTexture tex) { _previewTex = tex; }
 
+        /// <summary>
+        /// 回前台后小窗 SurfaceTexture 重建：重绑 GLES 预览 surface；
+        /// 若摄像头已断开（息屏/切后台被系统回收）则立即触发重开采集。
+        /// </summary>
+        internal void OnPreviewResumed(SurfaceTexture tex)
+        {
+            _previewTex = tex;
+            _handler.Post(() =>
+            {
+                if (!_alive) return;
+                try { _gl?.RebindPreview(tex); } catch (Exception ex) { Log.Warn("CallVideo", "重绑预览失败：" + ex.Message); }
+                // 采集会话已断（摄像头被系统关掉）→ 强制重开；节流由 ScheduleReopenCamera 内部处理。
+                if (_cam == null || _session == null)
+                {
+                    _lastReopenMs = 0;   // 回前台是用户主动行为，绕过节流立即重开
+                    ScheduleReopenCamera("回前台恢复采集");
+                }
+            });
+        }
+
         public void Start()
         {
             if (_alive) return;
@@ -748,13 +768,61 @@ namespace AhoChatA
             private readonly CallVideoSender _o;
             public CamCallback(CallVideoSender o) { _o = o; }
             public override void OnOpened(CameraDevice camera) { _o.OnCameraOpened(camera); }
-            public override void OnDisconnected(CameraDevice camera) { try { camera.Close(); } catch { } }
+            public override void OnDisconnected(CameraDevice camera)
+            {
+                try { camera.Close(); } catch { }
+                // 息屏/切后台时系统可能回收摄像头；通话未挂断则延迟自动重开，
+                // 否则回前台后采集永远停在断开状态（对方看不到本机画面）。
+                _o.ScheduleReopenCamera("摄像头断开");
+            }
             public override void OnError(CameraDevice camera, CameraError error)
             {
                 try { camera.Close(); } catch { }
                 Log.Error("CallVideo", "摄像头错误：" + error);
+                _o.ScheduleReopenCamera("摄像头错误 " + error);
             }
         }
+
+        private long _lastReopenMs;
+        private volatile bool _reopenPending;
+
+        /// <summary>
+        /// 摄像头被系统回收（息屏/切后台）后延迟重开。带节流与去重，避免错误风暴；
+        /// 通话已挂断(_alive=false)则不再重开。重开沿用当前前后摄与旋转角。
+        /// </summary>
+        internal void ScheduleReopenCamera(string reason)
+        {
+            if (!_alive || _reopenPending) return;
+            long now = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+            if (now - _lastReopenMs < 1200) return;   // 1.2s 节流，防止反复错误重启
+            _lastReopenMs = now;
+            _reopenPending = true;
+            _handler.PostDelayed(() =>
+            {
+                _reopenPending = false;
+                if (!_alive || _cm == null) return;
+                try
+                {
+                    CloseCamera();
+                    string id = PickCameraId(_front);
+                    if (id == null) return;
+                    var chars = _cm.GetCameraCharacteristics(id);
+                    try
+                    {
+                        var o = chars.Get(CameraCharacteristics.SensorOrientation);
+                        if (o != null) _sensorOrientation = (int)o;
+                    }
+                    catch { }
+                    UpdateDisplayRotation();
+                    Log.Info("CallVideo", "自动重开摄像头（" + reason + "）旋转=" + _displayRotation + "° 前置=" + _front);
+                    _cm.OpenCamera(id, new CamCallback(this), _handler);
+                }
+                catch (Exception ex) { Log.Warn("CallVideo", "自动重开摄像头失败：" + ex.Message); }
+            }, 600);
+        }
+
+        /// <summary>采集链路是否仍存活（会话与摄像头都在）。界面回前台据此判断是否需要重建。</summary>
+        public bool IsCaptureAlive { get { return _alive && _cam != null && _session != null; } }
     }
 
     /// <summary>对端视频：收 UDP 分片 → 组帧 → 硬解 → 渲染到 Surface。</summary>

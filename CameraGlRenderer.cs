@@ -111,6 +111,7 @@ namespace AhoChatA
 
         private IEGL10 _egl;
         private EGLDisplay _display;
+        private EGLConfig _config;      // EGL 配置：回前台重绑预览 surface 时复用
         private EGLContext _context;
         private EGLSurface _encWindow;     // 绑定编码器 input surface
         private EGLSurface _prevWindow;    // 绑定本地预览 TextureView surface（可能为 null）
@@ -201,6 +202,7 @@ namespace AhoChatA
                 int[] numCfg = new int[1];
                 if (!_egl.EglChooseConfig(_display, cfgSpec, configs, 1, numCfg) || numCfg[0] < 1)
                 { Android.Util.Log.Error("CamGL", "EglChooseConfig 失败"); return false; }
+                _config = configs[0];
 
                 int[] ctxAttr = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL10.EglNone };
                 _context = _egl.EglCreateContext(_display, configs[0], EGL10.EglNoContext, ctxAttr);
@@ -341,36 +343,76 @@ namespace AhoChatA
 
                 // ② 同一帧送本地小窗：与编码输出完全相同的变换（DrawQuad 同一套镜像状态）。
                 //    mirrorPreview 由构造参数决定，现在恒为 false —— 小窗所见即对方所见。
-                //    比例与编码帧一致(3:4)，小窗也是 3:4，实际正好铺满；
-                //    万一尺寸比例不同，也只是留黑边，绝不拉伸/裁剪。
-                if (_prevWindow != null)
-                {
-                    _egl.EglMakeCurrent(_display, _prevWindow, _prevWindow, _context);
-                    int[] pw = new int[1] { _outW }, ph = new int[1] { _outH };
-                    try
-                    {
-                        _egl.EglQuerySurface(_display, _prevWindow, EGL_WIDTH, pw);
-                        _egl.EglQuerySurface(_display, _prevWindow, EGL_HEIGHT, ph);
-                    }
-                    catch { }
-                    int vw = pw[0] > 0 ? pw[0] : _outW;
-                    int vh = ph[0] > 0 ? ph[0] : _outH;
-                    float scale = Math.Min((float)vw / _outW, (float)vh / _outH);
-                    int dw = Math.Max(1, (int)(_outW * scale));
-                    int dh = Math.Max(1, (int)(_outH * scale));
-                    int dx = (vw - dw) / 2, dy = (vh - dh) / 2;
-
-                    GLES20.GlClearColor(0f, 0f, 0f, 1f);
-                    GLES20.GlClear(GL_COLOR_BUFFER_BIT);
-                    GLES20.GlViewport(dx, dy, dw, dh);
-                    DrawQuad(_mirrorPreview);
-                    _egl.EglSwapBuffers(_display, _prevWindow);
-                }
+                //    关键：预览 surface 在息屏/切后台时会被系统销毁，这一步独立 try，
+                //    失败只影响小窗显示，绝不能干扰 ① 的编码发送（对方画面优先）。
+                DrawPreviewQuad();
             }
             catch (Exception ex)
             {
-                Android.Util.Log.Warn("CamGL", "渲染异常：" + ex.Message);
+                Android.Util.Log.Warn("CamGL", "编码渲染异常：" + ex.Message);
             }
+        }
+
+        /// <summary>把同一帧画到本地小窗 surface；surface 失效时丢弃并置空，等待回前台重绑。</summary>
+        private void DrawPreviewQuad()
+        {
+            if (_prevWindow == null || !_eglReady) return;
+            try
+            {
+                _egl.EglMakeCurrent(_display, _prevWindow, _prevWindow, _context);
+                int[] pw = new int[1] { _outW }, ph = new int[1] { _outH };
+                try
+                {
+                    if (!_egl.EglQuerySurface(_display, _prevWindow, EGL_WIDTH, pw) ||
+                        !_egl.EglQuerySurface(_display, _prevWindow, EGL_HEIGHT, ph))
+                        throw new Java.Lang.RuntimeException("预览 surface 已失效");
+                }
+                catch (Exception)
+                {
+                    // 小窗 surface 已被销毁（息屏/切后台）：释放旧 EGLSurface 引用，
+                    // 本帧跳过；编码链路不受影响，回前台会重新绑定。
+                    try { _egl.EglDestroySurface(_display, _prevWindow); } catch { }
+                    _prevWindow = null;
+                    Android.Util.Log.Info("CamGL", "预览 surface 失效，已解绑（编码继续）");
+                    return;
+                }
+                int vw = pw[0] > 0 ? pw[0] : _outW;
+                int vh = ph[0] > 0 ? ph[0] : _outH;
+                float scale = Math.Min((float)vw / _outW, (float)vh / _outH);
+                int dw = Math.Max(1, (int)(_outW * scale));
+                int dh = Math.Max(1, (int)(_outH * scale));
+                int dx = (vw - dw) / 2, dy = (vh - dh) / 2;
+
+                GLES20.GlClearColor(0f, 0f, 0f, 1f);
+                GLES20.GlClear(GL_COLOR_BUFFER_BIT);
+                GLES20.GlViewport(dx, dy, dw, dh);
+                DrawQuad(_mirrorPreview);
+                _egl.EglSwapBuffers(_display, _prevWindow);
+                // 预览渲染后把 context 切回编码器窗口，保证下一帧 ① 的 makeCurrent 状态干净。
+                _egl.EglMakeCurrent(_display, _encWindow, _encWindow, _context);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("CamGL", "预览渲染异常（编码继续）：" + ex.Message);
+            }
+        }
+
+        /// <summary>回前台后小窗 SurfaceTexture 重建，重新绑定预览 EGLSurface。</summary>
+        internal void RebindPreview(SurfaceTexture previewTex)
+        {
+            if (!_eglReady || previewTex == null) return;
+            try
+            {
+                try { _egl.EglMakeCurrent(_display, EGL10.EglNoSurface, EGL10.EglNoSurface, _context); } catch { }
+                if (_prevWindow != null) { try { _egl.EglDestroySurface(_display, _prevWindow); } catch { } _prevWindow = null; }
+                try { _previewSurface?.Release(); } catch { }
+                _previewSurface = new Surface(previewTex);
+                _prevWindow = _egl.EglCreateWindowSurface(_display, _config, _previewSurface, null);
+                if (_prevWindow == EGL10.EglNoSurface) _prevWindow = null;
+                _egl.EglMakeCurrent(_display, _encWindow, _encWindow, _context);
+                Android.Util.Log.Info("CamGL", "预览 surface 已重绑=" + (_prevWindow != null));
+            }
+            catch (Exception ex) { Android.Util.Log.Warn("CamGL", "重绑预览失败：" + ex.Message); }
         }
 
         /// <summary>用当前 program/STMatrix 画一个铺满 viewport 的四边形。</summary>

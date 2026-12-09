@@ -116,6 +116,10 @@ namespace AhoChatA
         private Surface _remoteSurface;
         private bool _videoStarted;
 
+        // 通话期间持有部分 WakeLock：防止息屏后 CPU 休眠导致摄像头采集/编码线程停摆。
+        // 屏幕仍可正常熄灭（PARTIAL_WAKE_LOCK 只锁 CPU，不锁屏幕），不额外耗电亮屏。
+        private PowerManager.WakeLock _callWakeLock;
+
         /// <summary>本端预览画面旋转角（0/90/180/270）：由摄像头传感器方向 + 屏幕方向决定。</summary>
         public int LocalVideoRotation { get { try { return _vtx == null ? 0 : _vtx.DisplayRotation; } catch { return 0; } } }
         /// <summary>对端画面旋转角（0/90/180/270）：由对端视频帧头携带。</summary>
@@ -360,8 +364,17 @@ namespace AhoChatA
 
         public void AttachLocalPreview(SurfaceTexture tex)
         {
+            bool wasStarted = _videoStarted;
             _localPreview = tex;
             TryStartVideo();
+            // 视频通道已起、但界面 surface 是新建的（切后台/息屏回来）：
+            // 重绑 GLES 预览并把可能被系统回收的摄像头采集拉起来。
+            // 首次启动时 TryStartVideo 内部已 AttachPreview，不要重复。
+            if (wasStarted && _vtx != null)
+            {
+                try { _vtx.OnPreviewResumed(tex); }
+                catch (Exception ex) { Log.Warn("Call", "恢复本机预览失败：" + ex.Message); }
+            }
         }
 
         public void AttachRemoteSurface(Surface surface)
@@ -449,6 +462,7 @@ namespace AhoChatA
                     _vtx.Start();
                 }
                 _videoStarted = _vtx != null;
+                if (_videoStarted) AcquireWakeLock();
                 Log.Info("Call", "视频通道已启动 → " + s.PeerIp + ":" + VideoPort);
             }
             catch (Exception ex)
@@ -457,9 +471,35 @@ namespace AhoChatA
             }
         }
 
+        /// <summary>获取部分 WakeLock：息屏后 CPU 不停，摄像头采集/编码线程继续跑（屏幕可正常熄灭）。</summary>
+        private void AcquireWakeLock()
+        {
+            try
+            {
+                if (_callWakeLock == null)
+                {
+                    var pm = (PowerManager)_ctx.GetSystemService(Context.PowerService);
+                    _callWakeLock = pm.NewWakeLock(WakeLockFlags.Partial, "AhoChat:VideoCall");
+                    _callWakeLock.SetReferenceCounted(false);
+                }
+                if (!_callWakeLock.IsHeld) { _callWakeLock.Acquire(); Log.Info("Call", "通话 WakeLock 已获取（防息屏休眠）"); }
+            }
+            catch (Exception ex) { Log.Warn("Call", "获取 WakeLock 失败：" + ex.Message); }
+        }
+
+        private void ReleaseWakeLock()
+        {
+            try
+            {
+                if (_callWakeLock != null && _callWakeLock.IsHeld) _callWakeLock.Release();
+            }
+            catch { }
+        }
+
         private void StopVideo()
         {
             _videoStarted = false;
+            ReleaseWakeLock();
             try { _vtx?.Dispose(); } catch { }
             _vtx = null;
             try { _vrx?.Dispose(); } catch { }
