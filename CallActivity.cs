@@ -35,6 +35,8 @@ namespace AhoChatA
         private Surface _remoteSurface;
         private Handler _ui;
         private bool _subscribed;
+        private int _remoteRotation = -1;   // 对端画面旋转角，避免重复应用
+        private int _localRotation = -1;    // 本端预览旋转角
         private bool _cameraPermissionAsked;
         private bool _cameraPermissionDenied;
         private Action _pendingAfterCamera;
@@ -92,19 +94,21 @@ namespace AhoChatA
                 (tex, w, h) =>
                 {
                     _remoteSurface = new Surface(tex);
+                    ApplyRemoteRotation();
                     _call?.AttachRemoteSurface(_remoteSurface);
                 },
-                null,
+                (w, h) => ApplyRemoteRotation(),
                 () => { try { _remoteSurface?.Release(); } catch { } _remoteSurface = null; });
 
             _local.SurfaceTextureListener = new TexListener(
                 (tex, w, h) =>
                 {
                     _localTexture = tex;
+                    ApplyLocalRotation();
                     if (CheckSelfPermission(Android.Manifest.Permission.Camera) == Permission.Granted)
                         _call?.AttachLocalPreview(tex);
                 },
-                null,
+                (w, h) => ApplyLocalRotation(),
                 null);
 
             _hangup.SetBackgroundResource(Resource.Drawable.call_btn_danger);
@@ -133,7 +137,13 @@ namespace AhoChatA
                 if (snap == null) return;
                 _call.SetSpeaker(!snap.Speaker);
             };
-            _switch.Click += (s, e) => _call?.SwitchCamera();
+            _switch.Click += (s, e) =>
+            {
+                _call?.SwitchCamera();
+                _localRotation = -1;
+                _ui.RemoveCallbacks(ApplyLocalRotation);
+                _ui.PostDelayed(ApplyLocalRotation, 500);
+            };
 
             // 来电页可能被系统回收后重建：靠 Intent 标记恢复"正在来电"的界面形态
             bool incoming = Intent != null && Intent.GetBooleanExtra("incoming", false);
@@ -170,6 +180,7 @@ namespace AhoChatA
             if (!_subscribed)
             {
                 _call.StateChanged += OnCallState;
+                _call.VideoRotationChanged += OnVideoRotation;
                 _subscribed = true;
             }
             Apply(_call.Snapshot);
@@ -186,7 +197,11 @@ namespace AhoChatA
         protected override void OnDestroy()
         {
             try { _ui?.RemoveCallbacks(Tick); } catch { }
-            if (_subscribed && _call != null) _call.StateChanged -= OnCallState;
+            if (_subscribed && _call != null)
+            {
+                _call.StateChanged -= OnCallState;
+                _call.VideoRotationChanged -= OnVideoRotation;
+            }
             _subscribed = false;
             try { _remoteSurface?.Release(); } catch { }
             _remoteSurface = null;
@@ -210,6 +225,15 @@ namespace AhoChatA
         private void OnCallState(CallSnapshot s)
         {
             RunOnUiThread(() => Apply(s));
+        }
+
+        private void OnVideoRotation(int deg)
+        {
+            RunOnUiThread(() =>
+            {
+                _remoteRotation = -1;   // 强制重算，避免被去重逻辑跳过
+                ApplyRemoteRotation();
+            });
         }
 
         private void Apply(CallSnapshot s)
@@ -262,12 +286,13 @@ namespace AhoChatA
 
             if (s.Phase == CallPhase.Active && video)
             {
-                try { _local.Rotation = 0; } catch { }
-                try { _local.ScaleX = -1f; } catch { }   // 前置预览镜像，符合直觉
                 if (CheckSelfPermission(Android.Manifest.Permission.Camera) == Permission.Granted)
                 {
                     _cameraPermissionDenied = false;
                     _call?.TryStartVideo();
+                    // 视频通道异步建立：短暂延迟后再按传感器方向转正本地预览
+                    _ui.RemoveCallbacks(ApplyLocalRotation);
+                    _ui.PostDelayed(ApplyLocalRotation, 400);
                 }
                 else if (!_cameraPermissionAsked)
                 {
@@ -380,6 +405,53 @@ namespace AhoChatA
                 _call?.Hangup(L10n.T("已取消"), true);
                 Finish();
             }
+        }
+
+        /// <summary>
+        /// 把解码出来的横躺帧（传感器原始方向，固定 640x480）按给定角度转正并居中铺满视图。
+        /// deg=0/90/180/270；mirror=前置本地预览时水平镜像。
+        /// </summary>
+        private void ApplyVideoTransform(TextureView view, int deg, bool mirror)
+        {
+            if (view == null || view.Width <= 0 || view.Height <= 0) return;
+            deg = ((deg % 360) + 360) % 360;
+            float vw = view.Width, vh = view.Height;
+            float cx = vw / 2f, cy = vh / 2f;
+
+            // TextureView 默认已把解码/摄像头帧拉伸铺满整个视图，矩阵作用于该视图坐标系。
+            // 所以不能再拿固定源尺寸(640x480)二次缩放——那会把旋转后的画面缩小、产生黑边。
+            // 旋转 90/270 后内容的等效宽高互换，只需按视图宽高比放大到 cover 即可。
+            bool quarter = (deg == 90 || deg == 270);
+            float effW = quarter ? vh : vw;   // 旋转后内容在视图坐标系里的等效宽
+            float effH = quarter ? vw : vh;
+            float scale = Math.Max(vw / effW, vh / effH);
+
+            var m = new Matrix();
+            m.PostRotate(deg, cx, cy);
+            if (scale > 1.001f) m.PostScale(scale, scale, cx, cy);
+            if (mirror) m.PostScale(-1f, 1f, cx, cy);
+            view.SetTransform(m);
+        }
+
+        /// <summary>对端画面：按对端视频帧头携带的旋转角转正（不镜像）。</summary>
+        private void ApplyRemoteRotation()
+        {
+            int deg = _call == null ? 0 : _call.RemoteVideoRotation;
+            if (deg == _remoteRotation && _remote.Width > 0) return;
+            _remoteRotation = deg;
+            ApplyVideoTransform(_remote, deg, false);
+        }
+
+        /// <summary>本端预览：按本端传感器/屏幕方向转正，前置摄像头水平镜像。</summary>
+        private void ApplyLocalRotation()
+        {
+            if (_call == null) return;
+            int deg = _call.LocalVideoRotation;
+            bool front = true;
+            try { front = _call.IsFrontCamera; } catch { }
+            if (deg == _localRotation && _local.Width > 0) return;
+            _localRotation = deg;
+            ApplyVideoTransform(_local, deg, front);
         }
 
         /// <summary>把 TextureView 的三个回调拆成三个委托，省得为两个视图写两个类。</summary>

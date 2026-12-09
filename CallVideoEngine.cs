@@ -77,10 +77,13 @@ namespace AhoChatA
         public const int HeaderSize = 12;
         public const uint Magic = 0x4C435631;   // "LCV1"
 
-        public static byte[] Pack(uint frameId, int index, int total, bool key, byte[] data, int offset, int count)
+        // buf[3] 低 2 位：bit0=关键帧，bit1..2=旋转四分数(0..3, 表示 0/90/180/270°)
+        // 屏幕共享 ShareCast 不传 rotation，默认 0，协议完全兼容。
+        public static byte[] Pack(uint frameId, int index, int total, bool key, byte[] data, int offset, int count, int rotationQuarter = 0)
         {
             var buf = new byte[HeaderSize + count];
-            buf[0] = (byte)'L'; buf[1] = (byte)'C'; buf[2] = 1; buf[3] = (byte)(key ? 1 : 0);
+            buf[0] = (byte)'L'; buf[1] = (byte)'C'; buf[2] = 1;
+            buf[3] = (byte)((key ? 1 : 0) | ((rotationQuarter & 3) << 1));
             buf[4] = (byte)(frameId >> 24); buf[5] = (byte)(frameId >> 16); buf[6] = (byte)(frameId >> 8); buf[7] = (byte)frameId;
             buf[8] = (byte)(total >> 8); buf[9] = (byte)total;
             buf[10] = (byte)(index >> 8); buf[11] = (byte)index;
@@ -90,10 +93,17 @@ namespace AhoChatA
 
         public static bool Unpack(byte[] buf, int len, out uint frameId, out int index, out int total, out bool key, out int payloadOffset, out int payloadLen)
         {
-            frameId = 0; index = 0; total = 0; key = false; payloadOffset = 0; payloadLen = 0;
+            int rotation;
+            return Unpack(buf, len, out frameId, out index, out total, out key, out payloadOffset, out payloadLen, out rotation);
+        }
+
+        public static bool Unpack(byte[] buf, int len, out uint frameId, out int index, out int total, out bool key, out int payloadOffset, out int payloadLen, out int rotationQuarter)
+        {
+            frameId = 0; index = 0; total = 0; key = false; payloadOffset = 0; payloadLen = 0; rotationQuarter = 0;
             if (len <= HeaderSize) return false;
             if (buf[0] != 'L' || buf[1] != 'C' || buf[2] != 1) return false;
             key = (buf[3] & 1) != 0;
+            rotationQuarter = (buf[3] >> 1) & 3;
             frameId = ((uint)buf[4] << 24) | ((uint)buf[5] << 16) | ((uint)buf[6] << 8) | buf[7];
             total = (buf[8] << 8) | buf[9];
             index = (buf[10] << 8) | buf[11];
@@ -140,6 +150,40 @@ namespace AhoChatA
         private bool _front = true;
         private int _sensorOrientation;
         private int _w = TargetW, _h = TargetH;
+
+        /// <summary>
+        /// 画面显示旋转角（0/90/180/270）：摄像头传感器安装方向 + 设备当前屏幕方向补偿。
+        /// 传感器原始帧始终是横躺的，必须告诉渲染端转多少度才能正立。
+        /// </summary>
+        private int _displayRotation;
+        public int DisplayRotation { get { return _displayRotation; } }
+        public bool IsFront { get { return _front; } }
+
+        /// <summary>
+        /// 读取设备当前屏幕方向（0/90/180/270）。Activity 配置变更为竖屏时通常为 0。
+        /// </summary>
+        private int ReadDeviceRotation()
+        {
+            try
+            {
+                var wm = (Android.Views.IWindowManager)_ctx.GetSystemService(Context.WindowService);
+                if (wm == null) return 0;
+                return ((int)wm.DefaultDisplay.Rotation) * 90;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>
+        /// 按 Camera2 官方公式计算把传感器帧转正所需的角度。
+        /// 前置：sensor + device；后置：sensor - device（均取模 360）。
+        /// </summary>
+        private void UpdateDisplayRotation()
+        {
+            int device = ReadDeviceRotation();
+            _displayRotation = _front
+                ? (_sensorOrientation + device) % 360
+                : (_sensorOrientation - device + 360) % 360;
+        }
 
         // 编码器输出里的 SPS/PPS（已统一成 Annex-B，带 00 00 00 01 起始码）。
         // 每个关键帧发送前都会把它们前置进去，保证对端一定拿得到参数集来初始化解码器——
@@ -192,6 +236,10 @@ namespace AhoChatA
                 }
                 catch { }
 
+                UpdateDisplayRotation();
+                Log.Info("CallVideo", "传感器方向=" + _sensorOrientation + " 屏幕方向=" + ReadDeviceRotation() +
+                    " → 显示旋转=" + _displayRotation + "° 前置=" + _front);
+
                 StartEncoder();
                 _cm.OpenCamera(id, new CamCallback(this), _handler);
             }
@@ -214,6 +262,15 @@ namespace AhoChatA
                     CloseCamera();
                     string id = PickCameraId(_front);
                     if (id == null) return;
+                    var chars = _cm.GetCameraCharacteristics(id);
+                    try
+                    {
+                        var o = chars.Get(CameraCharacteristics.SensorOrientation);
+                        if (o != null) _sensorOrientation = (int)o;
+                    }
+                    catch { }
+                    UpdateDisplayRotation();
+                    Log.Info("CallVideo", "切换摄像头 → 显示旋转=" + _displayRotation + "° 前置=" + _front);
                     _cm.OpenCamera(id, new CamCallback(this), _handler);
                 }
                 catch (Exception ex) { Log.Warn("CallVideo", "切换摄像头失败：" + ex.Message); }
@@ -476,7 +533,7 @@ namespace AhoChatA
                 {
                     int off = i * CallVideoProtocol.MaxPayload;
                     int len = Math.Min(CallVideoProtocol.MaxPayload, payload.Length - off);
-                    var pkt = CallVideoProtocol.Pack(frameId, i, total, key, payload, off, len);
+                    var pkt = CallVideoProtocol.Pack(frameId, i, total, key, payload, off, len, _displayRotation / 90);
                     var seal = _seal;
                     if (seal == null) continue;   // 无认证密钥绝不发明文视频帧
                     var wire = seal.Seal(pkt);
@@ -698,6 +755,14 @@ namespace AhoChatA
         /// <summary>连续丢帧、需要请对端立刻补一个关键帧（IDR）时触发。</summary>
         public event Action OnNeedKeyFrame;
 
+        /// <summary>
+        /// 对端画面旋转角变化（0/90/180/270）：来自视频帧头，告知渲染端把画面转正。
+        /// 参数即顺时针旋转度数。
+        /// </summary>
+        public event Action<int> OnRotationChanged;
+        private int _remoteRotation = -1;
+        public int RemoteRotation { get { return _remoteRotation < 0 ? 0 : _remoteRotation; } }
+
         /// <summary>丢包率超阈值时触发，请本端通知对端降码率（自适应码率反馈）。</summary>
         public event Action OnVideoLoss;
 
@@ -794,8 +859,16 @@ namespace AhoChatA
                 var plain = seal.Open(data);
                 if (plain == null) return;
 
-                uint fid; int idx, total; bool key; int off, len;
-                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len)) return;
+                uint fid; int idx, total; bool key; int off, len; int rotation;
+                if (!CallVideoProtocol.Unpack(plain, plain.Length, out fid, out idx, out total, out key, out off, out len, out rotation)) return;
+
+                // 旋转角变化时通知渲染端（只在变化时触发，避免每帧刷 UI）
+                int rotationDeg = rotation * 90;
+                if (rotationDeg != _remoteRotation)
+                {
+                    _remoteRotation = rotationDeg;
+                    try { OnRotationChanged?.Invoke(rotationDeg); } catch { }
+                }
 
                 lock (_lock)
                 {

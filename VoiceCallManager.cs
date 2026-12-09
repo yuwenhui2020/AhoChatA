@@ -116,6 +116,15 @@ namespace AhoChatA
         private Surface _remoteSurface;
         private bool _videoStarted;
 
+        /// <summary>本端预览画面旋转角（0/90/180/270）：由摄像头传感器方向 + 屏幕方向决定。</summary>
+        public int LocalVideoRotation { get { try { return _vtx == null ? 0 : _vtx.DisplayRotation; } catch { return 0; } } }
+        /// <summary>对端画面旋转角（0/90/180/270）：由对端视频帧头携带。</summary>
+        public int RemoteVideoRotation { get { try { return _vrx == null ? 0 : _vrx.RemoteRotation; } catch { return 0; } } }
+        /// <summary>当前是否使用前置摄像头（本地预览据此决定是否镜像）。</summary>
+        public bool IsFrontCamera { get { try { return _vtx == null || _vtx.IsFront; } catch { return true; } } }
+        /// <summary>对端旋转角变化（任意线程，界面切主线程应用）。参数为顺时针度数。</summary>
+        public event Action<int> VideoRotationChanged;
+
         private CancellationTokenSource _timeoutCts;
         private const int TimeoutMs = 30000;
 
@@ -387,6 +396,11 @@ namespace AhoChatA
                 {
                     _vrx = new CallVideoReceiver(VideoPort);
                     _vrx.SetKey(videoKey, videoBinding);
+                    // 对端画面旋转角（视频帧头携带）→ 界面把远端 TextureView 转正
+                    _vrx.OnRotationChanged += deg =>
+                    {
+                        try { VideoRotationChanged?.Invoke(deg); } catch { }
+                    };
                     // 连续丢帧 / 解码停滞时请对端立刻补一个关键帧（PLI），别干等下一个周期 IDR
                     _vrx.OnNeedKeyFrame += () =>
                     {
