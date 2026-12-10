@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -158,6 +158,8 @@ namespace AhoChatA
         private readonly Dictionary<string, View> bubbleViews = new Dictionary<string, View>(StringComparer.Ordinal);
         // 音乐卡片：切歌时原地刷新这张卡片，不走「重建整个列表」（否则会闪、会丢滚动位置）
         private readonly Dictionary<string, MusicCardView> musicCards = new Dictionary<string, MusicCardView>(StringComparer.Ordinal);
+        // 设备信息卡片：每台设备一张，patch 到达时按 id 原地刷新
+        private readonly Dictionary<string, DeviceCardView> deviceCards = new Dictionary<string, DeviceCardView>(StringComparer.Ordinal);
 
         /* ---------------- 底部音乐迷你播放条 ---------------- */
         private View musicMiniBar;
@@ -638,59 +640,11 @@ namespace AhoChatA
                 try { Icons.Leading(devSelfBattery, DeviceStatus.Charging ? IconKind.Bolt : IconKind.Battery, TextSub, 13f, 4f); } catch { }
             }
 
-            // 其它设备：每个一行，形如 "Pixel 7 · 192.168.1.9 · 🔋56%"（过期 3 分钟的不显示）
-            if (devOthers != null)
-            {
-                devOthers.RemoveAllViews();
-                List<Dictionary<string, object>> list;
-                try { list = bridge == null ? null : bridge.GetDevicePresence(); } catch { list = null; }
-                if (list != null)
-                {
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    int shown = 0;
-                    foreach (var d in list)
-                    {
-                        if (shown >= 4) break;
-                        if (now - Msg.Num(d, "at", 0) > 180000) continue;
-                        var name = Msg.Str(d, "dev");
-                        if (string.IsNullOrEmpty(name)) name = Msg.Str(d, "name", L10n.T("设备"));
-                        var ip = Msg.Str(d, "ip", "?");
-                        var peer = Msg.Str(d, "peer");
-                        long bat = Msg.Num(d, "battery", -1);
-                        var batText = bat < 0 ? L10n.T("电量 --") : bat + "%" + (Msg.Bool(d, "charging") ? L10n.T(" 充电") : "");
-                        var link = Msg.Str(d, "links");
-                        if (string.IsNullOrEmpty(link)) link = Msg.Str(d, "link");
-
-                        // 一行：名称·IP·电量 + 连接方式图标（可多个）；点击提示是否私聊
-                        var row = new LinearLayout(this) { Orientation = Android.Widget.Orientation.Horizontal };
-                        row.SetGravity(GravityFlags.Center);
-
-                        var tv = new TextView(this);
-                        tv.Text = name + " · " + ip + " · " + batText;
-                        tv.TextSize = 10;
-                        tv.SetTextColor(new Android.Graphics.Color(unchecked((int)0xFF9AA0A6)));
-                        row.AddView(tv);
-
-                        // 电量后面跟连接方式图标。同一台设备可能同时经「蓝牙 + 局域网 /
-                        // WLAN Direct」接入，每个已连链路各画一个图标，一眼看出怎么连上的。
-                        var kinds = LinkIconsOf(link, ip);
-                        for (int k = 0; k < kinds.Count && k < 4; k++)
-                        {
-                            var ic = new IconView(this, kinds[k]);
-                            ic.IconColor = unchecked((int)0xFF9AA0A6);
-                            var lp = new LinearLayout.LayoutParams(Dp(12), Dp(12));
-                            lp.LeftMargin = Dp(3);
-                            row.AddView(ic, lp);
-                        }
-
-                        var capName = name; var capPeer = peer;
-                        row.SetMinimumHeight(Dp(IosStyle.ControlHeight));
-                        row.Click += (s, e) => PromptPrivateChat(capPeer, capName);
-                        devOthers.AddView(row);
-                        shown++;
-                    }
-                }
-            }
+            // 其它设备的「名称 · IP · 电量」列表已移除：
+            // 现在每台设备在 mesh 频道里都有自己的「设备信息卡片」（devicecard），
+            // 那里有比 IP 和电量完整得多的实时状态；状态条只保留本机一行，不再重复别人的 IP/电量。
+            if (devOthers != null && devOthers.Visibility != ViewStates.Gone)
+                devOthers.Visibility = ViewStates.Gone;
         }
 
         /// <summary>设备行的连接方式图标：蓝牙 / WLAN Direct / 网络（WiFi 或 qaul）。</summary>
@@ -1333,6 +1287,16 @@ namespace AhoChatA
                                 if (musicCards.TryGetValue(Msg.Str(msg, "id"), out card) && card != null)
                                 {
                                     card.Apply(msg);
+                                    break;
+                                }
+                            }
+                            // 设备信息卡片（CPU/内存/网速/电量…）：同样只刷新这一张，不重建整屏
+                            if (Msg.Kind(msg) == MchatBridge.DeviceCardKind)
+                            {
+                                DeviceCardView dcard;
+                                if (deviceCards.TryGetValue(Msg.Str(msg, "id"), out dcard) && dcard != null)
+                                {
+                                    dcard.Apply(msg);
                                     break;
                                 }
                             }
@@ -2215,6 +2179,7 @@ namespace AhoChatA
             msgList.RemoveAllViews();
             bubbleViews.Clear();
             musicCards.Clear();
+            deviceCards.Clear();
             lastRenderTime = 0;
 
             List<Dictionary<string, object>> messages;
@@ -2423,6 +2388,31 @@ namespace AhoChatA
                 vv.LayoutParameters = vLp;
                 vv.LongClick += (s, e) => { ShowMessageMenu(captured); };
                 col.AddView(vv);
+            }
+            else if (kind == MchatBridge.DeviceCardKind)
+            {
+                // 设备信息卡片：一台设备在 mesh 频道里固定一张，每 3 秒 patch 原地刷新
+                View dv;
+                try
+                {
+                    var card = new DeviceCardView(this, msg);
+                    deviceCards[id] = card;
+                    card.LayoutParameters = new LinearLayout.LayoutParams(
+                        (int)(Resources.DisplayMetrics.WidthPixels * 0.66), ViewGroup.LayoutParams.WrapContent);
+                    dv = card;
+                }
+                catch (Exception ex)
+                {
+                    Android.Util.Log.Warn("Mchat", "设备信息卡片渲染失败: " + ex.Message);
+                    dv = new TextView(this) { Text = BubbleText(msg), TextSize = 15 };
+                }
+                var dLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+                dLp.RightMargin = Dp(4);
+                dLp.LeftMargin = Dp(4);
+                dv.LayoutParameters = dLp;
+                dv.LongClick += (s, e) => { ShowMessageMenu(captured); };
+                col.AddView(dv);
             }
             else if (kind == "musiccard")
             {

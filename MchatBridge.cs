@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -329,6 +329,11 @@ namespace AhoChatA
         // ===== Mchat 频道「设备常驻状态」=====
         /// <summary>设备状态帧（电量/IP/设备名）：只更新状态条，不进聊天记录、不渲染气泡。</summary>
         public const string DevStatKind = "devstat";
+        /// <summary>
+        /// 设备信息卡片：每个设备在 mesh 频道里占一张，字段与 PC 端 DeviceCardHost 完全一致，
+        /// 每 3 秒用 op=patch 原地刷新同一张卡（对端没收到过就按 patch 内容补建一张）。
+        /// </summary>
+        public const string DeviceCardKind = "devicecard";
         /// <summary>设备请求帧（目前用于「请求对端定位」）。</summary>
         public const string DevReqKind = "devreq";
         /// <summary>
@@ -1778,13 +1783,128 @@ namespace AhoChatA
             try { DevicePresenceChanged?.Invoke(); } catch { }
         }
 
+        /* ============================================================
+         * 设备信息卡片（mesh 频道常驻，一台设备一张）
+         *  · 字段与 PC 端 AhoChatW/DeviceCardHost.cs 逐字一致
+         *  · 新卡 = 先本地落地，再用 op=patch 发出；对端没见过就按 patch 补建
+         *  · 卡片 id 由本机 peerId 派生，所以 App 重启后仍是同一张卡
+         * ============================================================ */
+
+        private System.Timers.Timer deviceCardTimer;
+        private long deviceCardSeq;
+
+        /// <summary>本机设备信息卡片的稳定 id（同一台手机永远是同一张卡）。</summary>
+        public string DeviceCardId
+        {
+            get
+            {
+                try
+                {
+                    using (var sha = System.Security.Cryptography.SHA1.Create())
+                    {
+                        var h = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(peerId ?? ""));
+                        var sb = new System.Text.StringBuilder("devcard-", 16);
+                        for (int i = 0; i < 6; i++) sb.Append(h[i].ToString("x2"));
+                        return sb.ToString();
+                    }
+                }
+                catch { return "devcard-android"; }
+            }
+        }
+
+        /// <summary>
+        /// 采样并广播本机设备信息（3 秒一拍）。对端按 target 原地刷新同一张卡，
+        /// 没收到过首帧的设备会拿这条 patch 直接补建卡片。
+        /// </summary>
+        public void PublishDeviceCard()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(peerId)) return;
+                var conv = MeshConv;
+                var id = DeviceCardId;
+                var fields = DeviceMetrics.CardFields(DeviceStatus.DeviceName, DeviceStatus.Ip, ++deviceCardSeq);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                var body = new Dictionary<string, object>(fields)
+                {
+                    ["id"] = id,
+                    ["conv"] = conv,
+                    ["kind"] = DeviceCardKind,
+                    ["from"] = peerId,
+                    ["fromName"] = displayName,
+                    ["text"] = L10n.T("设备信息")
+                };
+
+                // 本机先落地：第一次建卡，之后原地替换（气泡时间保持首次发卡时间）
+                var prev = store.Get(id);
+                if (prev != null)
+                {
+                    if (prev.TryGetValue("time", out var pt) && pt != null) body["time"] = pt;
+                    if (store.Replace(body)) Emit("msgupd", body);
+                }
+                else
+                {
+                    body["time"] = now;
+                    if (store.Add(body, true))
+                    {
+                        AppendHistory(body);
+                        Emit("message", body);
+                    }
+                }
+
+                var frame = new Dictionary<string, object>(fields)
+                {
+                    ["id"] = Guid.NewGuid().ToString("N"),
+                    ["conv"] = conv,
+                    ["kind"] = Msg.ControlKind,
+                    ["op"] = MsgOp.Patch,
+                    ["target"] = id,
+                    ["patchKind"] = DeviceCardKind,
+                    ["from"] = peerId,
+                    ["fromName"] = displayName,
+                    ["time"] = now
+                };
+                _dedupEngine.MarkSeen(frame["id"].ToString());
+                Deliver(frame, null);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("Mchat", "广播设备信息卡片失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>启动 3 秒一拍的设备信息广播（幂等）。</summary>
+        public void StartDeviceCardLoop()
+        {
+            try
+            {
+                if (deviceCardTimer != null) return;
+                deviceCardTimer = new System.Timers.Timer(3000);
+                deviceCardTimer.Elapsed += (s, e) => { try { PublishDeviceCard(); } catch { } };
+                deviceCardTimer.Start();
+                // 立刻来一拍，别让新频道空着 3 秒
+                try { PublishDeviceCard(); } catch { }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("Mchat", "启动设备信息广播失败: " + ex.Message);
+            }
+        }
+
+        private void StopDeviceCardLoop()
+        {
+            try { deviceCardTimer?.Stop(); } catch { }
+            try { deviceCardTimer?.Dispose(); } catch { }
+            deviceCardTimer = null;
+        }
+
         /// <summary>
         /// 广播本机状态（设备名 / IP / 电量）到 Mchat 频道。
         /// devstat 帧只用来刷新各端顶部的常驻状态条，不写聊天记录、不产生气泡。
         /// </summary>
         public void BroadcastDeviceStatus(string conv = null)
-        {
-            var targets = string.IsNullOrEmpty(conv) ? MchatChannelConvs() : new List<string> { conv };
+        {            var targets = string.IsNullOrEmpty(conv) ? MchatChannelConvs() : new List<string> { conv };
             var battery = DeviceStatus.Battery;
             foreach (var c in targets)
             {
@@ -3296,6 +3416,9 @@ namespace AhoChatA
 
             // 上线握手：告知昵称与本机所在房间，便于对端补全私聊标题
             AnnouncePresence();
+
+            // 设备信息卡片：mesh 频道里本机的常驻卡（CPU/内存/网速/电量…），3 秒一拍原地刷新
+            try { StartDeviceCardLoop(); } catch (Exception ex) { Android.Util.Log.Warn("Mchat", "设备信息广播启动失败: " + ex.Message); }
 
             Emit("ready", new
             {
@@ -11235,6 +11358,7 @@ namespace AhoChatA
         public void Shutdown()
         {
             started = false;
+            try { StopDeviceCardLoop(); } catch { }
             try { voiceCall?.Hangup(); } catch { }
             try { mid?.Stop(); } catch { }
             try { cts?.Cancel(); } catch { }

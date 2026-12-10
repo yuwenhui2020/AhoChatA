@@ -100,6 +100,7 @@
     <Compile Include="DrawboardDiscovery.cs" />
     <!-- LanChat 频道：设备常驻状态（电量/IP）、定位上报、短信转发 -->
     <Compile Include="DeviceStatus.cs" />
+    <Compile Include="DeviceMetrics.cs" />
     <Compile Include="LocationReporter.cs" />
     <Compile Include="SmsReceiver.cs" />
     <Compile Include="SmsForwarder.cs" />
@@ -267,6 +268,7 @@
     <Compile Include="Chat\MediaCard.cs" />
     <Compile Include="Chat\MediaCompress.cs" />
     <Compile Include="Chat\MusicCardView.cs" />
+    <Compile Include="Chat\DeviceCardView.cs" />
     <Compile Include="Chat\ListenTogether.cs" />
     <Compile Include="Chat\SharedPlaylistIndex.cs" />
     <Compile Include="Chat\SyncClock.cs" />
