@@ -67,7 +67,7 @@ namespace AhoChatA
 
             return new Dictionary<string, object>
             {
-                ["text"] = "设备信息",
+                ["text"] = L10n.T("设备信息"),
                 ["dev"] = devName ?? "",
                 ["ip"] = ip ?? "",
                 ["os"] = "android",
