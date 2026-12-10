@@ -1883,8 +1883,18 @@ namespace AhoChatA
                 deviceCardTimer = new System.Timers.Timer(3000);
                 deviceCardTimer.Elapsed += (s, e) => { try { PublishDeviceCard(); } catch { } };
                 deviceCardTimer.Start();
-                // 立刻来一拍，别让新频道空着 3 秒
-                try { PublishDeviceCard(); } catch { }
+                // 先采一次基线（CPU/网速都要两次采样求差），再等 0.4 秒发第一张卡：
+                // 这样首帧的 CPU 和上下行就有真实值，不会先显示「--」再跳成数字。
+                try { DeviceMetrics.CardFields(DeviceStatus.DeviceName, DeviceStatus.Ip, 0); } catch { }
+                System.Threading.Tasks.Task.Run(async () =>
+                {
+                    try
+                    {
+                        await System.Threading.Tasks.Task.Delay(400);
+                        if (deviceCardTimer != null) PublishDeviceCard();
+                    }
+                    catch { }
+                });
             }
             catch (Exception ex)
             {

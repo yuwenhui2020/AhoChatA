@@ -2393,21 +2393,22 @@ namespace AhoChatA
             {
                 // 设备信息卡片：一台设备在 mesh 频道里固定一张，每 3 秒 patch 原地刷新
                 View dv;
+                // 宽度必须给死：卡片里「数值」那一列是 0dp + weight，wrap_content 会把它们压成 0，
+                // 卡片就只剩一排标签。0.66 屏宽与音乐/视频卡片看齐，上限 300dp 免得太宽。
+                int cardW = Math.Min((int)(Resources.DisplayMetrics.WidthPixels * 0.66), Dp(300));
                 try
                 {
                     var card = new DeviceCardView(this, msg);
                     deviceCards[id] = card;
-                    card.LayoutParameters = new LinearLayout.LayoutParams(
-                        (int)(Resources.DisplayMetrics.WidthPixels * 0.66), ViewGroup.LayoutParams.WrapContent);
                     dv = card;
                 }
                 catch (Exception ex)
                 {
                     Android.Util.Log.Warn("Mchat", "设备信息卡片渲染失败: " + ex.Message);
                     dv = new TextView(this) { Text = BubbleText(msg), TextSize = 15 };
+                    cardW = ViewGroup.LayoutParams.WrapContent;
                 }
-                var dLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent);
+                var dLp = new LinearLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WrapContent);
                 dLp.RightMargin = Dp(4);
                 dLp.LeftMargin = Dp(4);
                 dv.LayoutParameters = dLp;
