@@ -126,6 +126,9 @@ namespace AhoChatA
         {
             if (intent != null && intent.Action == ActionStop)
             {
+                // 通知栏的「停止共享」也要告诉电脑关掉投屏窗口，否则那边会一直转着重连。
+                try { ChatActivity.SendCastStopTo(ChatActivity.ActiveCastIp, IpCameraServer.Instance.UsedHttpPort); } catch { }
+                try { ChatActivity.ActiveCastIp = null; ChatActivity.ActiveCastPort = 0; } catch { }
                 Interlocked.Exchange(ref _stopRequested, 1);
                 ClearPendingAuth();
                 StopScreenShareAsync();

@@ -204,6 +204,18 @@ namespace AhoChatA
                 string pw = SavedPassword(ip, port);
                 if (pwBoxRef != null) pwBoxRef.Text = pw;
 
+                // 电脑端通告了"远控需要密码"：即使本地存过密码也停在连接详情页，
+                // 让用户在明确的界面里核对设备码/密码后再点连接，不再悄悄直连。
+                bool forceDetail = it != null && it.GetBooleanExtra("forceDetail", false);
+                if (forceDetail)
+                {
+                    ShowConnectPage();
+                    if (manualCardRef != null) manualCardRef.Visibility = ViewStates.Visible;
+                    statusTxt.Text = L10n.T("这台电脑设置了连接密码，请确认后连接");
+                    pwBoxRef?.RequestFocus();
+                    return;
+                }
+
                 if (auto)
                 {
                     // 一键远控：不展示 IP / 端口 / 设备码输入框，设备信息都已自动带来。
@@ -306,8 +318,10 @@ namespace AhoChatA
                         if (!p.TryGetValue("ip", out var ip) || string.IsNullOrEmpty(ip)) continue;
                         string name = p.TryGetValue("name", out var nm) ? nm : ip;
                         string dc = p.TryGetValue("dc", out var dcs) ? (dcs ?? "") : "";
+                        string rps = p.TryGetValue("rp", out var rpsv) ? (rpsv ?? "") : "0";
+                        bool needPwd = rps == "1" || (bool.TryParse(rps, out var rpb) && rpb);
                         found++;
-                        AddPeerRow(foundCard, name, ip, rd, dc);
+                        AddPeerRow(foundCard, name, ip, rd, dc, needPwd);
                     }
                 }
             }
@@ -352,7 +366,8 @@ namespace AhoChatA
             connectPage.AddView(go, Margins(Dp(IosStyle.PageInset - 2), Dp(8), Dp(IosStyle.PageInset - 2), Dp(20)));
         }
 
-        private void AddPeerRow(LinearLayout card, string name, string ip, int port, string deviceCode)
+        private void AddPeerRow(LinearLayout card, string name, string ip, int port, string deviceCode,
+            bool passwordRequired = false)
         {
             var row = new LinearLayout(this) { Orientation = Orientation.Vertical };
             row.SetPadding(Dp(IosStyle.PageInset), Dp(8), Dp(IosStyle.PageInset), Dp(8));
@@ -367,8 +382,25 @@ namespace AhoChatA
             d.SetPadding(0, Dp(2), 0, 0);
             row.AddView(d);
 
-            // 这台是通过局域网 hello 发现的：直接免设备码/密码连接，不再弹输入表单
-            row.Click += (s, e) => StartSession(ip, port, deviceCode, "", true);
+            // 这台是通过局域网 hello 发现的：没设密码就直接连进画面；
+            // 通告了 rp=1 的电脑先把 IP/设备码填好停在连接页，让用户输密码。
+            row.Click += (s, e) =>
+            {
+                if (passwordRequired && string.IsNullOrEmpty(SavedPassword(ip, port)))
+                {
+                    if (ipBoxRef != null) ipBoxRef.Text = ip;
+                    if (portBoxRef != null) portBoxRef.Text = port.ToString();
+                    if (codeBoxRef != null) codeBoxRef.Text = DeskShare.RdDeviceCode.Format(deviceCode);
+                    if (pwBoxRef != null) pwBoxRef.Text = "";
+                    if (manualCardRef != null) manualCardRef.Visibility = ViewStates.Visible;
+                    ShowConnectPage();
+                    statusTxt.Text = L10n.T("这台电脑设置了连接密码，请确认后连接");
+                    pwBoxRef?.RequestFocus();
+                    return;
+                }
+                StartSession(ip, port, deviceCode, passwordRequired ? SavedPassword(ip, port) : "",
+                    !passwordRequired);
+            };
             card.AddView(row);
             card.AddView(Divider());
         }

@@ -244,6 +244,7 @@ namespace AhoChatA
                     if (type != 1 && type != 5) continue;
                     if (!FeedNal(nal)) return;
                 }
+                _pts += 33333;                       // 30fps 步长（微秒），每帧只走一次
                 Drain();
 
                 // 【配好却零输出 → 换封装模式再试一次】
@@ -396,12 +397,11 @@ namespace AhoChatA
         {
             try
             {
-                int index = -1;
-                for (int attempt = 0; attempt < 5; attempt++)
-                {
-                    index = _codec.DequeueInputBuffer(2000);
-                    if (index >= 0) break;
-                }
+                // 以前最多等 2000µs×5=10ms，而这个方法最初跑在 socket 读线程上：
+                // 解码器一忙，读线程就被卡住，网络帧堆在内核里，画面越看越滞后。
+                // 现在解码已移到独立帧泵，这里也不必长等；拿不到缓冲就跳过这一包，
+                // 下一帧会继续喂，真解不出来再由 RdSession 的关键帧请求兜底。
+                int index = _codec.DequeueInputBuffer(0);
                 if (index < 0) return true;      // 暂时没空位，下个包再送
                 Java.Nio.ByteBuffer input = _codec.GetInputBuffer(index);
                 if (input == null) return false;
@@ -419,7 +419,8 @@ namespace AhoChatA
                     input.Put(nal);
                 }
                 _codec.QueueInputBuffer(index, 0, input.Position(), _pts, 0);
-                _pts += 33333;                       // 30fps 步长（微秒）
+                // PTS 按"帧"推进，不按 NAL：同一帧被拆成多个 NAL 时共用一个时间戳，
+                // 否则解码器看到的时间轴会被拉长几十倍，输出节奏和输入节奏对不上。
                 _fedNals++;
                 return true;
             }

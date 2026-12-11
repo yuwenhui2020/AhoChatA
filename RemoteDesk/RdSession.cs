@@ -61,6 +61,31 @@ namespace AhoChatA
         /// <summary>目标码率参考（kbps），填进 EncodeQos 与 EncodeEx 的 BitrateKbps。</summary>
         private int _bitrateKbps = 4000;
 
+        /*
+         * 【帧泵 · 对齐 Painter 网页端的 decodeFrame 串行队列】
+         * 以前 H.264/JPEG 的解码都跑在 ReadLoopAsync 里：MediaCodec 等输入缓冲时
+         * dequeue 会阻塞读线程，期间 socket 上的帧全部堆在内核缓冲区，表现就是
+         * "画面一顿一顿、鼠标操作延迟很大"。现在读线程只负责把帧放进队列，
+         * 解码/合成全由单独的任务串行处理；队列过长时丢掉过期的整帧并要关键帧。
+         * 区域差分帧不能丢中间帧（会留残影），宁可排多几帧也不打断合成。
+         */
+        private readonly System.Collections.Concurrent.BlockingCollection<byte[]> _frameQueue
+            = new System.Collections.Concurrent.BlockingCollection<byte[]> ();
+        private Task _framePump;
+        private const int MaxQueuedFrames = 4;
+        private const int MaxQueuedRegionFrames = 12;
+        private long _droppedFrames;
+        private long _lastKeyFrameAt;
+
+        /// <summary>
+        /// 区域差分帧的合成底图。服务端发来的是 BGRA（Windows Format32bppArgb），
+        /// 而 Android ARGB_8888 位图的内存是 RGBA 字节序（见 RdScreenGrabber 的同类处理），
+        /// 所以入底图时统一换成 RGBA，Publish 时就能整块 CopyPixelsFromBuffer。
+        /// </summary>
+        private byte[] _backing;
+        private int _backingW;
+        private int _backingH;
+
         /// <summary>集中设置（参考 ScreenStream：首帧快出画面，先用较低 fps 起步，ABR 再提升）。</summary>
         private ScreenShareSettings _settings;
         private ScreenShareSettings Settings
@@ -201,6 +226,10 @@ namespace AhoChatA
         /// <summary>向电脑端请求一个关键帧（IDR），让它能立刻起播。</summary>
         public void RequestKeyFrame()
         {
+            // 底图失效/拥塞时每帧都催关键帧会把上行队列塞满，限到 1 秒一次。
+            long now = UtcNowMs();
+            if (_lastKeyFrameAt != 0 && now - _lastKeyFrameAt < 1000) return;
+            _lastKeyFrameAt = now;
             SendCore(Protocol.MessageType.ForceKeyFrame, new byte[0]);
         }
 
@@ -300,6 +329,7 @@ namespace AhoChatA
 
                 Connected = true;
                 StartSendPump();
+                StartFramePump();
                 var loop = ReadLoopAsync(_cts.Token);
                 // v2 能力协商：主动声明查看端能力（旧被控端不认识 type=43 会走 default 忽略，
                 // 会话照常完成）；1.5s 等不到 Ack 由 StartCapabilityWatch 降级，不阻塞连接。
@@ -401,6 +431,43 @@ namespace AhoChatA
             RequestQuality(fps, maxWidth, PreferH264);
         }
 
+        /// <summary>启动唯一的帧处理线程：解码、区域合成都在这里串行完成。</summary>
+        private void StartFramePump()
+        {
+            CancellationToken ct = _cts != null ? _cts.Token : CancellationToken.None;
+            _framePump = Task.Run(() =>
+            {
+                while (!ct.IsCancellationRequested && !_stopped)
+                {
+                    byte[] frame;
+                    try { frame = _frameQueue.Take(ct); }
+                    catch { break; }
+                    try { HandleVideoFrame(frame); } catch { }
+                }
+            });
+        }
+
+        /// <summary>读线程调用：只做入队，不做任何解码/位图操作。</summary>
+        private void EnqueueVideoFrame(byte[] frame)
+        {
+            if (frame == null || frame.Length < 14) return;
+            bool region = (frame[0] & Protocol.FLAG_REGION) != 0;
+            int limit = region ? MaxQueuedRegionFrames : MaxQueuedFrames;
+            if (_frameQueue.Count >= limit)
+            {
+                // 整帧过期就丢最旧的：它已经没有显示价值，越排队越滞后。
+                // 区域帧是增量帧，丢中间一帧会留残影，只有真的积到上限才清队列并要 IDR。
+                if (!region || _frameQueue.Count >= MaxQueuedRegionFrames)
+                {
+                    while (_frameQueue.Count > 0 && _frameQueue.TryTake(out _)) { }
+                    Interlocked.Increment(ref _droppedFrames);
+                    _backing = null;
+                    RequestKeyFrame();
+                }
+            }
+            try { _frameQueue.Add(frame); } catch { }
+        }
+
         private async Task ReadLoopAsync(CancellationToken ct)
         {
             try
@@ -433,7 +500,7 @@ namespace AhoChatA
                     switch (msg.Value.type)
                     {
                         case Protocol.MessageType.VideoFrame:
-                            HandleVideoFrame(msg.Value.payload);
+                            EnqueueVideoFrame(msg.Value.payload);
                             break;
                         case Protocol.MessageType.CapabilityAck:
                             HandleCapabilityAck(msg.Value.payload);
@@ -482,14 +549,14 @@ namespace AhoChatA
             int h = Protocol.ReadInt32(p, 6);
             if (w <= 0 || h <= 0) return;
 
-            // 区域增量帧：v1（LegacyCaps）沿用旧行为直接跳过；v2 协商出 RegionFrame
-            // 时先记录并忽略本帧（区域合成尚未实现），但**不整条连接断掉**。
+            // 区域增量帧：格式与 Painter / MchatW 服务端 BuildRegionFrame 完全一致。
+            // 以前这里直接 return，而服务端默认走区域差分 —— 于是绝大多数帧都被丢掉，
+            // 只有每 4 秒一次的全帧才出画面，看起来就是"卡卡的"。现在真正合成到
+            // 底图再交给界面，和 Painter 网页端 drawRegions 是同一套语义。
             if ((flags & Protocol.FLAG_REGION) != 0)
             {
                 if ((_caps & Protocol.Capability.RegionFrame) != 0)
-                {
-                    LogD(L10n.T("[远控] 收到 FLAG_REGION 增量帧（区域合成未实现，已忽略本帧，不断连）"));
-                }
+                    HandleRegionFrame(p, 14, w, h, (flags & 2) != 0);
                 return;
             }
 
@@ -527,6 +594,9 @@ namespace AhoChatA
                     if (bmp == null) return;
                     FrameWidth = bmp.Width;
                     FrameHeight = bmp.Height;
+                    // 全帧也要落到合成底图：服务端下一次可能改发区域帧，
+                    // 没有这张底图就只能等下一次 4 秒重同步。
+                    CopyBitmapToBacking(bmp, bmp.Width, bmp.Height);
                     FrameReady?.Invoke(bmp);
                 }
                 else if (codec == Protocol.CODEC_H264)
@@ -563,6 +633,7 @@ namespace AhoChatA
                     if (!UsingH264)
                     {
                         UsingH264 = true;
+                        _backing = null;   // 编码方式变了，旧底图不再能作为区域帧基准
                         CodecChanged?.Invoke(true);
                     }
                     // 解码器刚配好（或换了 Surface）时，向电脑要一个关键帧：
@@ -576,31 +647,174 @@ namespace AhoChatA
                 }
                 else if (codec == Protocol.CODEC_RAW)
                 {
-                    // 原始 RGBA：手工逐行拷到 Bitmap（ARGB_8888）
-                    Bitmap bmp = Bitmap.CreateBitmap(w, h, Bitmap.Config.Argb8888);
-                    int stride = w * 4;
-                    int[] row = new int[w];
-                    for (int y = 0; y < h; y++)
+                    // 原始 BGRA：整块拷进来后把 B/R 对调成 Android 位图的 RGBA，
+                    // 再整块 CopyPixelsFromBuffer，比过去逐像素 SetPixels 快一个数量级。
+                    long needLong = (long)w * h * 4;
+                    if (needLong <= 0 || needLong > 128L * 1024 * 1024) return;
+                    int need = (int)needLong;
+                    if (len < need || dataOff + need > p.Length) return;
+                    byte[] raw = new byte[need];
+                    Buffer.BlockCopy(p, dataOff, raw, 0, need);
+                    for (int i = 0; i < need; i += 4)
                     {
-                        int off = dataOff + y * stride;
-                        if (off + stride > p.Length) break;
-                        for (int x = 0; x < w; x++)
-                        {
-                            int i = off + x * 4;
-                            byte b = p[i], g = p[i + 1], r = p[i + 2], a = p[i + 3];
-                            row[x] = (a << 24) | (r << 16) | (g << 8) | b;
-                        }
-                        bmp.SetPixels(row, 0, w, 0, y, w, 1);
+                        byte bgr = raw[i]; raw[i] = raw[i + 2]; raw[i + 2] = bgr;
                     }
+                    _backing = raw;
+                    _backingW = w;
+                    _backingH = h;
                     FrameWidth = w;
                     FrameHeight = h;
-                    FrameReady?.Invoke(bmp);
+                    PublishBacking(w, h);
                 }
             }
             catch
             {
                 // 单帧解码失败无需中断会话，下一帧继续
             }
+        }
+
+        /* ===================== 区域帧合成（对齐 Painter drawRegions） ===================== */
+
+        /// <summary>准备与 w×h 匹配的全屏底图。返回 false 表示尺寸异常或内存过大。</summary>
+        private bool EnsureBacking(int w, int h)
+        {
+            long needLong = (long)w * h * 4;
+            if (w <= 0 || h <= 0 || needLong <= 0 || needLong > 128L * 1024 * 1024) return false;
+            int need = (int)needLong;
+            if (_backing == null || _backingW != w || _backingH != h || _backing.Length != need)
+            {
+                _backing = new byte[need];
+                _backingW = w;
+                _backingH = h;
+            }
+            return true;
+        }
+
+        /// <summary>把一张 JPEG/JPEG 块解码出的位图写进底图。位图用完后立即回收。</summary>
+        private void CopyBitmapToBacking(Bitmap bmp, int w, int h)
+        {
+            if (bmp == null || !EnsureBacking(w, h)) return;
+            int[] pixels = new int[w * h];
+            bmp.GetPixels(pixels, 0, w, 0, 0, w, h);
+            // Bitmap.GetPixels 给的是 ARGB int；底图按 Android 位图内存序 RGBA 存放。
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                int c = pixels[i];
+                int o = i * 4;
+                _backing[o] = (byte)(c >> 16);       // R
+                _backing[o + 1] = (byte)(c >> 8);    // G
+                _backing[o + 2] = (byte)c;           // B
+                _backing[o + 3] = (byte)(c >> 24);   // A
+            }
+        }
+
+        /// <summary>把合成底图交给界面显示。底图已是 RGBA，整块灌进 ARGB_8888 位图即可。</summary>
+        private void PublishBacking(int w, int h)
+        {
+            if (_backing == null || _backingW != w || _backingH != h) return;
+            Bitmap bmp = Bitmap.CreateBitmap(w, h, Bitmap.Config.Argb8888);
+            try
+            {
+                bmp.CopyPixelsFromBuffer(Java.Nio.ByteBuffer.Wrap(_backing));
+                if (UsingH264)
+                {
+                    UsingH264 = false;
+                    CodecChanged?.Invoke(false);
+                }
+                FrameWidth = w;
+                FrameHeight = h;
+                FrameReady?.Invoke(bmp);
+            }
+            catch
+            {
+                try { bmp.Recycle(); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// 区域差分帧：[blockCount:4] 后跟每块 [x:4][y:4][w:4][h:4][len:4][data]。
+        /// jpegBlocks=true 时 data 是块 JPEG；否则是未压缩 BGRA。帧间必须严格串行，
+        /// 这正是帧泵存在的原因。
+        /// </summary>
+        private void HandleRegionFrame(byte[] p, int off, int w, int h, bool jpegBlocks)
+        {
+            if (off + 4 > p.Length) return;
+            if (!EnsureBacking(w, h))
+            {
+                RequestKeyFrame();
+                return;
+            }
+            int count = Protocol.ReadInt32(p, off);
+            off += 4;
+            if (count <= 0 || count > 4096) return;
+            _framesReceived++;
+            for (int i = 0; i < count; i++)
+            {
+                if (off + 20 > p.Length) return;
+                int bx = Protocol.ReadInt32(p, off);
+                int by = Protocol.ReadInt32(p, off + 4);
+                int bw = Protocol.ReadInt32(p, off + 8);
+                int bh = Protocol.ReadInt32(p, off + 12);
+                int len = Protocol.ReadInt32(p, off + 16);
+                off += 20;
+                if (len < 0 || off + len > p.Length) return;
+                if (bx >= 0 && by >= 0 && bw > 0 && bh > 0
+                    && (long)bx + bw <= w && (long)by + bh <= h)
+                {
+                    if (jpegBlocks)
+                    {
+                        Bitmap tile = BitmapFactory.DecodeByteArray(p, off, len);
+                        if (tile != null)
+                        {
+                            if (tile.Width == bw && tile.Height == bh)
+                            {
+                                int[] pixels = new int[bw * bh];
+                                tile.GetPixels(pixels, 0, bw, 0, 0, bw, bh);
+                                int stride = bw * 4;
+                                for (int y = 0; y < bh; y++)
+                                {
+                                    int src = y * bw;
+                                    int dst = ((by + y) * w + bx) * 4;
+                                    for (int x = 0; x < bw; x++)
+                                    {
+                                        int c = pixels[src + x];
+                                        int q = dst + x * 4;
+                                        _backing[q] = (byte)(c >> 16);
+                                        _backing[q + 1] = (byte)(c >> 8);
+                                        _backing[q + 2] = (byte)c;
+                                        _backing[q + 3] = (byte)(c >> 24);
+                                    }
+                                }
+                            }
+                            try { tile.Recycle(); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        int stride = bw * 4;
+                        if (len >= stride * bh)
+                        {
+                            // 原始块来自服务端 BGRA，逐像素换成 Android 位图的 RGBA。
+                            for (int y = 0; y < bh; y++)
+                            {
+                                int srcRow = off + y * stride;
+                                int dstRow = ((by + y) * w + bx) * 4;
+                                for (int x = 0; x < bw; x++)
+                                {
+                                    int src = srcRow + x * 4;
+                                    int dst = dstRow + x * 4;
+                                    _backing[dst] = p[src + 2];
+                                    _backing[dst + 1] = p[src + 1];
+                                    _backing[dst + 2] = p[src];
+                                    _backing[dst + 3] = p[src + 3];
+                                }
+                            }
+                        }
+                    }
+                }
+                off += len;
+            }
+            PublishBacking(w, h);
         }
 
         /// <summary>
@@ -812,6 +1026,12 @@ namespace AhoChatA
             _stream = null;
             _client = null;
             _secure = null;
+            // 重连前把上一会话在途的帧倒掉：否则旧画面会在新会话里闪一下。
+            while (_frameQueue.Count > 0 && _frameQueue.TryTake(out _)) { }
+            _backing = null;
+            _backingW = _backingH = 0;
+            try { _framePump?.Wait(200); } catch { }
+            _framePump = null;
             await Task.FromResult(0);
         }
 

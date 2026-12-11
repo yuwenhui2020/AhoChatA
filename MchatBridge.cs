@@ -6635,7 +6635,9 @@ namespace AhoChatA
                     // 设备码（9 位，可能为空）：界面上的“远程控制”直接拿它预填
                     ["dc"] = p.DeviceCode ?? "",
                     // 网页远控基址（TV/TVCMS 等）：非空时界面可给出「打开网页远控」入口
-                    ["ws"] = p.WebRemote ?? ""
+                    ["ws"] = p.WebRemote ?? "",
+                    // 远控是否要求密码：1 = 点设备卡要先进入连接详情页
+                    ["rp"] = p.RemotePasswordRequired ? "1" : "0"
                 });
             }
             return list;
@@ -10022,6 +10024,15 @@ namespace AhoChatA
                 var dcode = obj.TryGetValue("dc", out var dcv) ? (dcv?.ToString() ?? "") : "";
                 dcode = (dcode ?? "").Trim();
 
+                // PC 在 hello 的 rp 字段通告"远控是否要密码"：设备卡据此决定
+                // 点一下直接进桌面，还是先落到连接详情页填密码。
+                bool rpwd = false;
+                if (obj.TryGetValue("rp", out var rpv))
+                {
+                    string rps = rpv?.ToString() ?? "";
+                    rpwd = rps == "1" || (bool.TryParse(rps, out var rpb) && rpb);
+                }
+
                 // 对端的网页远控（可选）：TV / TVCMS / 画板在 hello 的 ws 字段通告自己的 HTTP 端口。
                 // 约定 ws 为端口数字（如 8080），用 hello 源 IP 拼成完整基址；也兼容直接写完整 URL。
                 var wrem = obj.TryGetValue("ws", out var wsv) ? (wsv?.ToString() ?? "") : "";
@@ -10109,6 +10120,7 @@ namespace AhoChatA
                     RemotePort = rport > 0 ? rport : (had ? prior.RemotePort : 0),
                     DeviceCode = !string.IsNullOrEmpty(dcode) ? dcode : (had ? prior.DeviceCode : ""),
                     WebRemote = !string.IsNullOrEmpty(wrem) ? wrem : (had ? prior.WebRemote : ""),
+                    RemotePasswordRequired = obj.ContainsKey("rp") ? rpwd : (had && prior.RemotePasswordRequired),
                     LastSeen = SysEnv.TickCount
                 };
 
@@ -11484,6 +11496,8 @@ namespace AhoChatA
             /// 为空表示对端不提供网页远控。
             /// </summary>
             public string WebRemote;
+            /// <summary>对端远控是否设置了连接密码（hello 的 rp 字段）。</summary>
+            public bool RemotePasswordRequired;
             public int LastSeen;
             /// <summary>该节点是通过 WLAN Direct（P2P）连上的，不是局域网组播发现的。</summary>
             public bool IsP2p;

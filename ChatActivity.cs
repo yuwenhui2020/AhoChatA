@@ -923,6 +923,9 @@ namespace AhoChatA
                 {
                     L10n.Toast(this, L10n.T("未授权屏幕录制，无法投屏"), ToastLength.Short).Show();
                     _castTargetIp = null;
+                    ActiveCastIp = null;
+                    ActiveCastPort = 0;
+                    if (_castButton != null) _castButton.Text = L10n.T("投屏");
                     return;
                 }
                 StartScreenCastToPc((int)resultCode, data);
@@ -1135,6 +1138,10 @@ namespace AhoChatA
         private const int ReqCastProjection = 9231;
         private string _castTargetIp;
         private string _castTargetName;
+        /// <summary>当前正投屏到的电脑（静态：通知栏停止时服务也要发 CASTSTOP）。</summary>
+        internal static string ActiveCastIp;
+        internal static int ActiveCastPort;
+        private Button _castButton;
 
         /// <summary>
         /// 设备卡上的「投屏」：向系统申请屏幕录制 → 开屏幕共享 → 告诉那台电脑来拉流。
@@ -1146,6 +1153,14 @@ namespace AhoChatA
         private void StartCastToPc(string ip, string name)
         {
             var sharing = IpCameraServer.Instance;
+            // 再点一次同一台电脑 = 停止投屏；以前按钮只能开不能关。
+            if (IsCastingTo(ip))
+            {
+                StopCastToPc(true);
+                return;
+            }
+            // 换一台电脑投屏：先停掉旧的，避免两个会话抢 MediaProjection。
+            if (sharing.IsRunning && !string.IsNullOrEmpty(ActiveCastIp)) StopCastToPc(false);
             if (sharing.IsRunning && sharing.Source != ShareSource.Screen)
             {
                 L10n.Toast(this, L10n.T("请先停止当前摄像头共享"), ToastLength.Long).Show();
@@ -1175,9 +1190,16 @@ namespace AhoChatA
             string name = _castTargetName;
             if (string.IsNullOrEmpty(ip)) return;
 
-            int shortSide = 1080;          // 电脑屏幕大，给足清晰度
-            int fps = ScreenShareSettings.Instance(this).MaxFps;
-            int br = 8_000_000;
+            // 流畅度优先：1080p@8Mbps 在手机上编码负担很重，投屏会一顿一顿。
+            // 按集中设置的缩放比例算短边（默认 50% → 540），最多 720；码率 5Mbps。
+            // 和 Painter 远程的思路一致：先把像素和码率降下来，帧率才稳得住。
+            var scr = ScreenShareSettings.Instance(this);
+            int shortSide = Math.Min(720, scr.ShortSideFromScale(1080, 720));
+            int fps = Math.Min(scr.MaxFps, 30);
+            int br = 5_000_000;
+            ActiveCastIp = ip;
+            ActiveCastPort = 0;
+            if (_castButton != null) _castButton.Text = L10n.T("停止投屏");
             try
             {
                 var i = new Intent(this, typeof(ScreenCastService));
@@ -1209,7 +1231,7 @@ namespace AhoChatA
                         var sharing = IpCameraServer.Instance;
                         if (sharing.IsRunning && sharing.Source == ShareSource.Screen && sharing.HasFrame)
                             port = sharing.UsedHttpPort;
-                        if (port > 0) break;
+                        if (port > 0) { ActiveCastPort = port; break; }
                     }
                     if (port <= 0)
                     {
@@ -1231,6 +1253,54 @@ namespace AhoChatA
                     Android.Util.Log.Warn("Mchat", "投屏邀请失败: " + ex.Message);
                 }
             }) { IsBackground = true }.Start();
+        }
+
+        /// <summary>当前是否正在往这台电脑投屏。</summary>
+        private static bool IsCastingTo(string ip)
+        {
+            if (string.IsNullOrEmpty(ip) || string.IsNullOrEmpty(ActiveCastIp)) return false;
+            return string.Equals(ip, ActiveCastIp, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>停止投屏：关前台服务、停采集，并通知那台电脑关掉投屏窗口。</summary>
+        private void StopCastToPc(bool toast)
+        {
+            string ip = ActiveCastIp ?? _castTargetIp ?? "";
+            int port = ActiveCastPort;
+            if (port <= 0)
+            {
+                try { port = IpCameraServer.Instance.UsedHttpPort; } catch { }
+            }
+            ActiveCastIp = null;
+            ActiveCastPort = 0;
+            _castTargetIp = null;
+            _castTargetName = null;
+            if (_castButton != null) _castButton.Text = L10n.T("投屏");
+
+            try
+            {
+                var i = new Intent(this, typeof(ScreenCastService));
+                i.SetAction(ScreenCastService.ActionStop);
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.O) StartForegroundService(i);
+                else StartService(i);
+            }
+            catch { }
+            try { IpCameraServer.Instance.Stop(); } catch { }
+            SendCastStopTo(ip, port);
+            if (toast) L10n.Toast(this, L10n.T("已停止投屏"), ToastLength.Short).Show();
+        }
+
+        /// <summary>把停止投屏指令定向发给目标电脑（不是广播，别误关别人的画面）。</summary>
+        internal static void SendCastStopTo(string ip, int port)
+        {
+            if (string.IsNullOrEmpty(ip)) return;
+            try
+            {
+                string myIp = DeviceStatus.Ip ?? "";
+                string cmd = "CASTSTOP|" + myIp + "|" + port + "|" + DeviceStatus.DeviceName;
+                CoreHost.Bridge?.SendControlTo(ip, cmd);
+            }
+            catch { }
         }
 
         /* ===================== 事件 ===================== */
@@ -4298,6 +4368,9 @@ namespace AhoChatA
             if (p.ContainsKey("rd")) int.TryParse(p["rd"], out rdPort);
             string code = p.ContainsKey("dc") ? p["dc"] : "";
             string webRemote = p.ContainsKey("ws") ? p["ws"] : "";
+            // rp=1 表示这台电脑设置了远控密码：点设备卡先落到连接详情页，
+            // 没设密码则一路直通远程桌面画面。
+            bool pwdRequired = p.ContainsKey("rp") && p["rp"] == "1";
 
             var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
 
@@ -4337,8 +4410,9 @@ namespace AhoChatA
             actions.SetGravity(GravityFlags.CenterVertical);
             actions.SetPadding(Dp(IosStyle.CardInset), 0, Dp(IosStyle.CardInset), Dp(10));
 
-            // 统一加入等宽按钮（weight=1），无论几个按钮都平分这一行宽度
-            Action<string, long, int, EventHandler> addBtn = (text, bg, fg, click) =>
+            // 统一加入等宽按钮（weight=1），无论几个按钮都平分这一行宽度。
+            // 返回按钮本身：投屏按钮需要在点击后就地改成「停止投屏」。
+            Func<string, long, int, EventHandler, Button> addBtn = (text, bg, fg, click) =>
             {
                 var b = PillButton(text, bg, fg);
                 b.Gravity = GravityFlags.Center;
@@ -4346,11 +4420,12 @@ namespace AhoChatA
                 lp.SetMargins(Dp(3), 0, Dp(3), 0);
                 b.Click += click;
                 actions.AddView(b, lp);
+                return b;
             };
 
             bool rdReady = rdPort > 0 || isPc;   // PC 没通告端口也允许试（可能由系统服务托管）
             addBtn(L10n.T("远控"), rdReady ? 0xFFEAF6FE : 0xFFF2F3F5, rdReady ? Accent : TextSub,
-                (s, e) => OpenRemoteFor(ipAddr, rdPort, code, name, isPc));
+                (s, e) => OpenRemoteFor(ipAddr, rdPort, code, name, isPc, pwdRequired));
 
             // 网页远控：TV / TVCMS 这类"没有桌面被控端、只有网页控制台"的设备才显示。
             // Windows 端（MchatW）走专用加密远控协议，网页控制台按钮会让人误用，这里不再显示。
@@ -4370,9 +4445,19 @@ namespace AhoChatA
                 });
             }
 
-            // 投屏：把本机画面投到那台电脑上（只对电脑端显示）
+            // 投屏：把本机画面投到那台电脑上（只对电脑端显示）。
+            // 同一台电脑再点一次就是停止，不再出现"开了关不掉"。
             if (isPc && !string.IsNullOrEmpty(ipAddr))
-                addBtn(L10n.T("投屏"), 0xFFEAF6FE, Accent, (s, e) => StartCastToPc(ipAddr, name));
+            {
+                Button castBtn = null;
+                castBtn = addBtn(
+                    IsCastingTo(ipAddr) ? L10n.T("停止投屏") : L10n.T("投屏"),
+                    0xFFEAF6FE, Accent, (s, e) =>
+                    {
+                        _castButton = castBtn;
+                        StartCastToPc(ipAddr, name);
+                    });
+            }
 
             addBtn(L10n.T("消息"), 0xFFEAF6FE, Accent, (s, e) =>
             {
@@ -4401,7 +4486,7 @@ namespace AhoChatA
             // 不再展开通话面板——PC 端用户要的就是一键远控，没有"是否在线/端口/加密"的判断。
             // 其它设备保持原样：点头像名字展开语音/视频通话。
             if (isPc)
-                AvatarAndText(row, (s, e) => OpenRemoteFor(ipAddr, rdPort, code, name, true));
+                AvatarAndText(row, (s, e) => OpenRemoteFor(ipAddr, rdPort, code, name, true, pwdRequired));
             else
             {
                 EventHandler toggle = (s, e) =>
@@ -4444,7 +4529,8 @@ namespace AhoChatA
         /// <summary>从设备卡片一键远控 PC：IP / 端口 / 设备码全部自动带过去，用户无需判断
         /// 设备是否在线、是否通告端口、是否接受加密——这些全交给远控页自动处理。
         /// 非 PC 设备（未通告被控端口）仍给出明确提示，避免误点。</summary>
-        private void OpenRemoteFor(string ip, int rdPort, string code, string name, bool isPc)
+        private void OpenRemoteFor(string ip, int rdPort, string code, string name, bool isPc,
+            bool passwordRequired = false)
         {
             if (!isPc && rdPort <= 0)
             {
@@ -4461,9 +4547,11 @@ namespace AhoChatA
             i.PutExtra("port", rdPort);
             i.PutExtra("code", code ?? "");
             i.PutExtra("name", name ?? "");
-            i.PutExtra("auto", true);
-            // 设备是从局域网发现包里来的 → 直连免设备码/密码，点一下就进画面
-            i.PutExtra("lanDirect", true);
+            // 没设密码的电脑：auto=1 + lanDirect=1，点设备卡直接进远程桌面画面。
+            // 设了密码的电脑：进连接详情页（IP/设备码已预填），由用户输入密码后再连。
+            i.PutExtra("auto", !passwordRequired);
+            i.PutExtra("lanDirect", !passwordRequired);
+            i.PutExtra("forceDetail", passwordRequired);
             StartActivity(i);
         }
 
