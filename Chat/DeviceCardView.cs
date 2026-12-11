@@ -53,9 +53,6 @@ namespace AhoChatA
 
         private readonly Dictionary<string, Row> _rowsMap = new Dictionary<string, Row>(StringComparer.Ordinal);
 
-        // 分档配色 + 电量绿，建一次复用
-        private readonly Drawable _barAccent, _barOrange, _barRed, _barGreen;
-
         private int Dp(int v) => (int)(v * _density + 0.5f);
 
         public DeviceCardView(Context ctx, IDictionary<string, object> msg) : base(ctx)
@@ -74,11 +71,6 @@ namespace AhoChatA
             _red = unchecked((int)0xFFFF3B30);
             _surface = palette.Surface;
             _trackColor = _night ? unchecked((int)0xFF2C2C2E) : unchecked((int)0xFFECEFF3);
-
-            _barAccent = IosStyle.Rounded(ctx, _accent, 1.5f);
-            _barOrange = IosStyle.Rounded(ctx, _orange, 1.5f);
-            _barRed = IosStyle.Rounded(ctx, _red, 1.5f);
-            _barGreen = IosStyle.Rounded(ctx, _green, 1.5f);
 
             Orientation = Orientation.Vertical;
             SetPadding(Dp(12), Dp(10), Dp(12), Dp(8));
@@ -253,13 +245,17 @@ namespace AhoChatA
                 row.Root.Visibility = ViewStates.Gone;
         }
 
-        /// <summary>占用条的颜色分档：电量越高越好（绿）；CPU/内存/GPU 越高越紧张（蓝→橙→红）。</summary>
+        /// <summary>
+        /// 占用条的颜色分档：电量越高越好（绿）；CPU/内存/GPU 越高越紧张（蓝→橙→红）。
+        /// 每次新建一个 Drawable 而不是复用：GradientDrawable 的 bounds 跟着所属 View 走，
+        /// 同一个实例挂在几个宽度不同的 fill 上时，条的宽度会被最后一个 View 的尺寸覆盖。
+        /// </summary>
         private Drawable BarDrawable(string key, double pct)
         {
-            if (key == "BAT") return _barGreen;
-            if (pct >= 85) return _barRed;
-            if (pct >= 60) return _barOrange;
-            return _barAccent;
+            if (key == "BAT") return IosStyle.Rounded(_ctx, _green, 1.5f);
+            if (pct >= 85) return IosStyle.Rounded(_ctx, _red, 1.5f);
+            if (pct >= 60) return IosStyle.Rounded(_ctx, _orange, 1.5f);
+            return IosStyle.Rounded(_ctx, _accent, 1.5f);
         }
 
         private Row EnsureRow(string key)
@@ -295,7 +291,7 @@ namespace AhoChatA
             }
             catch { }
 
-            var fill = new View(_ctx) { Background = _barAccent };
+            var fill = new View(_ctx) { Background = IosStyle.Rounded(_ctx, _accent, 1.5f) };
             track.AddView(fill, new LinearLayout.LayoutParams(0, -1, 50f));
 
             var spacer = new View(_ctx);

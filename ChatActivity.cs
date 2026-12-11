@@ -127,7 +127,6 @@ namespace AhoChatA
         // Mchat 频道顶部的设备常驻状态条（电量 / IP / 设备名 / 定位请求）
         private LinearLayout devBar, devOthers;
         private TextView devSelfName, devSelfIp, devSelfBattery, devAskLoc;
-        private bool devBarHidden;                 // 用户主动收起过
         private Handler devTimer;                  // 定时刷新电量
         private TextView otpCodeTxt, otpMetaTxt;   // 「设备」页本机的 6 位动态口令
 
@@ -309,7 +308,6 @@ namespace AhoChatA
             devAskLoc = FindViewById<TextView>(Resource.Id.devAskLoc);
             // 设备状态条常显：已去掉「点击状态条收起」和菜单里的隐藏开关，
             // 老版本收起来过的用户也强制恢复显示（否则会以为功能消失了）。
-            devBarHidden = false;
             if (devAskLoc != null)
             {
                 // 点一下：让频道内（或指定）设备连续发送 5 秒 GPS

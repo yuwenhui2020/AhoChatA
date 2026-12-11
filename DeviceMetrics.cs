@@ -61,8 +61,18 @@ namespace AhoChatA
             double up, down;
             SampleNet(out up, out down);
 
+            // 副标题：大多数手机的「设备名」本身就是机型（Build.Model），
+            // 再拼一遍会变成「IP · Redmi K60 · Redmi K60 · Android 13」，所以重复时只留系统版本。
             string model = "";
-            try { model = (Android.OS.Build.Model ?? "") + " · Android " + (Android.OS.Build.VERSION.Release ?? ""); }
+            try
+            {
+                string bm = (Android.OS.Build.Model ?? "").Trim();
+                string rel = (Android.OS.Build.VERSION.Release ?? "").Trim();
+                string sys = rel.Length > 0 ? "Android " + rel : "";
+                bool dup = bm.Length > 0
+                    && (devName ?? "").IndexOf(bm, StringComparison.OrdinalIgnoreCase) >= 0;
+                model = dup || bm.Length == 0 ? sys : (sys.Length > 0 ? bm + " · " + sys : bm);
+            }
             catch { }
 
             return new Dictionary<string, object>
@@ -141,8 +151,9 @@ namespace AhoChatA
             up = -1; down = -1;
             try
             {
-                long rx = Android.Net.TrafficStats.GetTotalRxBytes();
-                long tx = Android.Net.TrafficStats.GetTotalTxBytes();
+                // Xamarin 把 Java 的静态方法 getTotalRxBytes() 绑定成同名属性（没有 Get 前缀）
+                long rx = Android.Net.TrafficStats.TotalRxBytes;
+                long tx = Android.Net.TrafficStats.TotalTxBytes;
                 if (rx < 0 || tx < 0) return;
 
                 long now = Android.OS.SystemClock.ElapsedRealtime();

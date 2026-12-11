@@ -5546,6 +5546,10 @@ namespace AhoChatA
                     body.Remove("target");
                     body.Remove("patchKind");
 
+                    // 设备信息卡片每 3 秒来一拍：气泡时间要固定在「首次发卡」那一刻，
+                    // 否则卡片头部的时间会跟着一直跳（和音乐卡片切歌才换时间是两种语义）。
+                    bool isDevCard = string.Equals(Msg.Str(body, "kind"), DeviceCardKind, StringComparison.Ordinal);
+
                     // 本次没带封面/歌词/一起听列表就沿用原来那张卡片上的，
                     // 避免切歌后卡片变成空白、或每 20 秒的进度校正把播放列表抹掉
                     var prev = store.Get(target);
@@ -5564,19 +5568,27 @@ namespace AhoChatA
                             && prev.TryGetValue("lrc", out var oldLrc2) && oldLrc2 != null)
                             body["lrc"] = oldLrc2;
                         if (prev.TryGetValue("time", out var pt) && !body.ContainsKey("time")) body["time"] = pt;
+                        // 设备卡片：时间一律沿用首次发卡那一刻（对端每拍都带了 time）
+                        if (isDevCard && prev.TryGetValue("time", out var ptDev) && ptDev != null)
+                            body["time"] = ptDev;
                     }
 
                     if (prev != null)
                     {
                         if (store.Replace(body))
                         {
-                            AppendHistory(body);
+                            // 设备卡片的每一拍都只是刷新数值，不是「新事件」：
+                            // 不进历史（历史会驱动悬浮窗未读数 +1，3 秒涨一次谁受得了），
+                            // 悬浮窗本身读的是 store，数值照样是最新的。
+                            if (!isDevCard) AppendHistory(body);
                             Emit("msgupd", body);
                         }
                     }
                     else
                     {
                         // 后加入的设备没收到过原卡片：直接补一条，别让它永远空着
+                        if (!body.ContainsKey("time"))
+                            body["time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         store.Add(body, true);
                         AppendHistory(body);
                         Emit("message", body);
