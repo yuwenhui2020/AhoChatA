@@ -140,7 +140,7 @@ namespace AhoChatA
             _swP2p = AddSwitch(swBox, L10n.T("WLAN Direct（点对点直连）"),
                 L10n.T("无路由器时点对点直连", "Peer to peer without a router"), false);
             _swBt = AddSwitch(swBox, L10n.T("蓝牙（近场直连）"),
-                L10n.T("无网时近距离互联，仅限本程序", "Nearby link without a network, AhoChat only"), false);
+                L10n.T("无网时近距离互联，仅限本程序", "Nearby link without a network, AhoChat only"), true);
             _btHint = new TextView(this) { Text = "" };
             _btHint.TextSize = IosStyle.CaptionSize;
             _btHint.SetTextColor(SubColor);

@@ -3390,8 +3390,8 @@ namespace AhoChatA
                 StartQaulNode();
             }
 
-            // bitchat 蓝牙链路：**默认关闭**。它只是频道的一种传输方式，
-            // 只有切换进「启用了蓝牙链路」的频道时才真正开启。
+            // bitchat 蓝牙链路：默认开启（近场发现 ESP32 节点的关键链路）。
+            // 权限未授予时主动申请一次，授权回调里再真正 Enable，避免静默失败。
             try
             {
                 bitchatEnabled = LoadBitchatPref();
@@ -3399,7 +3399,24 @@ namespace AhoChatA
                 bitchat.OnMessage = OnBitchatMessage;
                 bitchat.OnNeighborChange = () => Emit("bitchat", GetBitchatStatus());
                 bitchat.OnLog = m => Android.Util.Log.Info("Bitchat", m);
-                if (bitchatEnabled) bitchat.Enable();
+                if (bitchatEnabled)
+                {
+                    if (bitchat.NeedsPermission())
+                    {
+                        bitchat.RequestPermission(granted =>
+                        {
+                            if (granted && bitchat.Enable())
+                            {
+                                bitchatEnabled = true;
+                                Emit("bitchat", GetBitchatStatus());
+                            }
+                        });
+                    }
+                    else if (!bitchat.Enable())
+                    {
+                        Android.Util.Log.Warn("Bitchat", "默认启用失败（可能蓝牙未开），等待用户手动开启");
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -4551,7 +4568,9 @@ namespace AhoChatA
         private bool LoadBitchatPref()
         {
             var prefs = context.GetSharedPreferences("Mchat", FileCreationMode.Private);
-            return prefs.GetBoolean("bitchatEnabled", false);
+            // 蓝牙是近场发现 ESP32 节点的关键链路，默认开启（用户明确要求）。
+            // 权限未授予时初始化段会走申请流程，不会静默失败。
+            return prefs.GetBoolean("bitchatEnabled", true);
         }
 
         /// <summary>蓝牙权限未在运行时授予时，由菜单触发申请；grant 后自动启用。</summary>
