@@ -7069,9 +7069,33 @@ namespace AhoChatA
                 {
                     if (!BitchatEnabled || bitchat == null || !bitchat.Running) return SendOutcome.NoPeer;
                     if (BtNeighborCount() <= 0) return SendOutcome.NoPeer;
-                    var env = EncodeMeshEnvelope(item.Payload);
-                    if (env == null) return SendOutcome.Failed;    // 超过 1500 字节，蓝牙搬不动，别重试
-                    bitchat.SendToRoom(Convs.ChanName(conv) ?? Convs.DefaultRoom, env, displayName);
+                    var room = Convs.ChanName(conv) ?? Convs.DefaultRoom;
+                    if (IsMeshConv(conv))
+                    {
+                        // mesh 频道禁止跨链路中继（SyncAcrossLinks 对 mesh 直接 return），
+                        // 无需 [[mesh]] 信封。直接发裸正文：ESP32 这类近场节点只读 bitchat 的
+                        // x 字段，包信封会让它显示成 [[mesh]]base64 乱码；PC/手机对端则走
+                        // OnBitchatMessage 的非信封路径照常落库。控制/卡片类消息（无正文）
+                        // 仍走下面的信封路径，保持完整帧语义。
+                        string plain = Msg.Str(item.Msg, "text") ?? "";
+                        if (plain.Length == 0)
+                        {
+                            var env0 = EncodeMeshEnvelope(item.Payload);
+                            if (env0 == null) return SendOutcome.Failed;
+                            bitchat.SendToRoom(room, env0, displayName);
+                        }
+                        else
+                        {
+                            Android.Util.Log.Info("Bitchat", "mesh 裸文 BLE 发送 room=" + room + " len=" + plain.Length);
+                            bitchat.SendToRoom(room, plain, displayName);
+                        }
+                    }
+                    else
+                    {
+                        var env = EncodeMeshEnvelope(item.Payload);
+                        if (env == null) return SendOutcome.Failed;    // 超过 1500 字节，蓝牙搬不动，别重试
+                        bitchat.SendToRoom(room, env, displayName);
+                    }
                     mesh.NoteTx(ChanLink.Bitchat, 0);
                     if (item.Relay) mesh.NoteRelayOut(ChanLink.Bitchat);
                     return SendOutcome.Sent;
@@ -7234,14 +7258,18 @@ namespace AhoChatA
             var links = new List<string>();
             try
             {
-                // 默认 mesh 频道强制只走局域网：防止有人借中继节点向外广播不良信息。
-                // WLAN Direct 视为本机另一张网卡，仍归入局域网链路。
+                // 默认 mesh 频道：局域网 + WLAN Direct + 蓝牙近场都走。
+                // 蓝牙只投给已建立的近场邻居（SendViaLink 的 Bitchat 分支按 BtNeighborCount 判定），
+                // 不经静态中转站、不做跨链路中继（SyncAcrossLinks 对 mesh 直接 return），
+                // 因此不会借中继节点向外广播，安全边界仍然成立。
                 if (ch != null && string.Equals(ch.Name, ChannelRegistry.DefaultChannelName, StringComparison.OrdinalIgnoreCase))
                 {
                     links.Add(ChanLink.Lan);
                     // WLAN Direct 视为本机另一张网卡，同属局域网：mesh 也走 P2P 链路，
                     // 但仍受 LanPeerGate 双向确认与「不经静态中转站」约束。
                     if (P2pEnabled) links.Add(ChanLink.P2p);
+                    // 近场蓝牙：让用户删掉 ESP32 的 WiFi 记录后，纯蓝牙也能收发 mesh 消息。
+                    if (BitchatEnabled) links.Add(ChanLink.Bitchat);
                     return links;
                 }
 
