@@ -866,6 +866,8 @@ namespace AhoChatA
                 }
                 else res.StatusCode = 200;
                 if (up.ContentLength >= 0) res.ContentLength64 = up.ContentLength;
+                else res.SendChunked = true;   // 上游 chunked（音频 CDN 常见）：网关必须也用 chunked，
+                                               // 否则 HttpListener 会缓冲整段到 EOF 才发，浏览器只能"下载完才播"
 
                 using (var src = up.GetResponseStream())
                 {
@@ -874,10 +876,13 @@ namespace AhoChatA
                     int n;
                     while ((n = src.Read(buf, 0, buf.Length)) > 0)
                     {
-                        try { outp.Write(buf, 0, n); }
+                        try
+                        {
+                            outp.Write(buf, 0, n);
+                            outp.Flush();   // 每收到一块就立刻推给播放器，实现"边收边播"而非攒完整首
+                        }
                         catch { break; }   // 客户端断开 → 结束
                     }
-                    try { outp.Flush(); } catch { }
                 }
                 // 流式写完后关闭响应，否则播放器一直等待 EOF（卡住 / 无法拖动）
                 try { res.Close(); } catch { }

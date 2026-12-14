@@ -923,6 +923,7 @@ namespace AhoChatA
                 else res.StatusCode = 200;
                 if (rawText != null) res.ContentLength64 = rawText.Length;
                 else if (up.ContentLength >= 0) res.ContentLength64 = up.ContentLength;
+                else res.SendChunked = true;   // 上游 chunked：网关同步 chunked，避免缓冲整段到 EOF 才发
 
                 if (warm || string.Equals(req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
                 { res.Close(); return; }
@@ -941,11 +942,10 @@ namespace AhoChatA
                     int n;
                     while ((n = src.Read(buf, 0, buf.Length)) > 0)
                     {
-                        try { outp.Write(buf, 0, n); }
+                        try { outp.Write(buf, 0, n); outp.Flush(); }   // 边收边推，播放器拿到首块即可起播
                         catch { break; }
                         if (segBuf != null && segBuf.Length + n <= 32L * 1024 * 1024) segBuf.Write(buf, 0, n);
                     }
-                    try { outp.Flush(); } catch { }
                 }
                 // 流式写完后必须关闭响应，否则客户端（hls.js / ExoPlayer）会一直等待 EOF，
                 // 导致视频/音频缓冲不结束、无法拖动；chunked 上游还会直接卡死。
