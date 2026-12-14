@@ -5,9 +5,6 @@ dist/
 build.log
 build_restore.log
 
-# 根目录一次性 APK（历史误提交，构建产物统一走 dist/）
-/*.apk
-
 # 本地临时目录：截图脚本、词典生成器、调试输出，不参与版本管理
 tmp/
 
