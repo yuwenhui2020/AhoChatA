@@ -649,6 +649,7 @@ namespace AhoChatA
             public int Rssi;
             public long LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             public BluetoothGatt Gatt;       // 中心侧：我们主动连上对方的 GATT
+            public bool Connecting;          // 已发起 ConnectGatt 但回调未到：防止扫描高频重复连接
             public bool ServerSide;          // 外设侧：对方连上我们的 GATT Server
             public bool Sending;             // GATT 同一时刻只允许一个未完成的写/通知（流控关键）
             public byte msgSeqCounter;
@@ -666,6 +667,7 @@ namespace AhoChatA
         {
             public int Total;
             public int Received;
+            public long CreatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             public readonly Dictionary<int, byte[]> Chunks = new Dictionary<int, byte[]>();
             public byte[] Assemble()
             {
@@ -763,8 +765,8 @@ namespace AhoChatA
                 {
                     if (characteristic?.Uuid.Equals(CharMsgUuid) == true)
                     {
-                        var v = value ?? characteristic.GetValue();
-                        owner.FeedChunk(device?.Address, v);
+                        var v = value ?? characteristic.GetValue() ?? Array.Empty<byte>();
+                        owner.FeedChunk(device?.Address ?? "", v);
                     }
                 }
                 catch (Exception ex) { owner.Log("OnCharacteristicWriteRequest: " + ex.Message); }
@@ -801,7 +803,7 @@ namespace AhoChatA
                     if (newState == ProfileState.Connected)
                     {
                         var p = owner.GetOrCreatePeer(address);
-                        p.Gatt = gatt;
+                        lock (p) { p.Connecting = false; p.Gatt = gatt; }
                         // 注意：不要清 ServerSide —— 两台设备可能同时互相连（双角色），
                         // 清掉会把另一条可用链路也丢掉。
                         owner.UpsertPeer(address, p);
@@ -816,7 +818,8 @@ namespace AhoChatA
                         try { gatt.Close(); } catch { }
                         if (p != null)
                         {
-                            lock (p) { if (p.Gatt == gatt) { p.Gatt = null; p.Sending = false; } }
+                            // 连接失败/断开都要清 Connecting，否则该地址被永久卡在"连接中"再不重连。
+                            lock (p) { if (p.Gatt == gatt) p.Gatt = null; p.Connecting = false; p.Sending = false; }
                             // 只有两个方向都断了才移出邻居表
                             if (p.Gatt == null && !p.ServerSide)
                                 lock (owner.peerGate) owner.peers.Remove(address);
@@ -871,7 +874,7 @@ namespace AhoChatA
                 try
                 {
                     if (characteristic?.Uuid.Equals(CharMsgUuid) == true)
-                        owner.FeedChunk(address, value ?? characteristic.GetValue());
+                        owner.FeedChunk(address, value ?? characteristic.GetValue() ?? Array.Empty<byte>());
                 }
                 catch (Exception ex) { owner.Log("OnCharacteristicChanged: " + ex.Message); }
             }
@@ -882,7 +885,7 @@ namespace AhoChatA
                 {
                     if (characteristic?.Uuid.Equals(CharReadUuid) == true)
                     {
-                        var v = value ?? characteristic.GetValue();
+                        var v = value ?? characteristic.GetValue() ?? Array.Empty<byte>();
                         var a = BitchatAnnounce.Decode(v);
                         if (a != null)
                         {
@@ -905,7 +908,7 @@ namespace AhoChatA
                 try
                 {
                     if (characteristic?.Uuid.Equals(CharMsgUuid) == true)
-                        owner.FeedChunk(address, characteristic.GetValue());
+                        owner.FeedChunk(address, characteristic.GetValue() ?? Array.Empty<byte>());
                 }
                 catch (Exception ex) { owner.Log("OnCharacteristicChanged(old): " + ex.Message); }
             }
@@ -916,7 +919,7 @@ namespace AhoChatA
                 {
                     if (status == GattStatus.Success && characteristic?.Uuid.Equals(CharReadUuid) == true)
                     {
-                        var a = BitchatAnnounce.Decode(characteristic.GetValue());
+                        var a = BitchatAnnounce.Decode(characteristic.GetValue() ?? Array.Empty<byte>());
                         if (a != null)
                         {
                             owner.MergeByPeerId(address, a.PeerId);
@@ -1000,9 +1003,16 @@ namespace AhoChatA
             if (!running) return;
             lock (peerGate)
             {
-                if (peers.TryGetValue(addr, out var p) && p.Gatt != null) return;
+                if (peers.TryGetValue(addr, out var p))
+                {
+                    // 已连上、或正在连接中：扫描每秒回调数次，不能每次都发起 ConnectGatt，
+                    // 否则同一设备并发多个 GATT 请求 → 系统 busy、时连时断、还费电。
+                    if (p.Gatt != null || p.Connecting) return;
+                }
                 if (peers.Count > MaxConnections) return;
             }
+            // 标记"连接中"：回调到达前一直有效，把高频扫描拦在外面。
+            GetOrCreatePeer(addr).Connecting = true;
             try
             {
                 var cb = new GattClientCb(this, addr);
@@ -1010,7 +1020,12 @@ namespace AhoChatA
                 try { device.ConnectGatt(context, false, cb, BluetoothTransports.Le); }
                 catch { device.ConnectGatt(context, false, cb); }
             }
-            catch (Exception ex) { Log(L10n.T("连接失败: ") + ex.Message); }
+            catch (Exception ex)
+            {
+                var p = GetOrCreatePeer(addr);
+                lock (p) p.Connecting = false;   // 发起失败要放行下次重试
+                Log(L10n.T("连接失败: ") + ex.Message);
+            }
         }
 
         /// <summary>断线后延迟重连（BLE 需主动重连恢复；厂商 ROM 偶尔静默断开）。</summary>
@@ -1060,6 +1075,9 @@ namespace AhoChatA
         }
 
         /// <summary>收到一个 BLE 分片：重组为完整包后交给 HandleIncomingBytes。</summary>
+        /// <summary>重组缓冲区超时（ms）：对端断线/走出范围后，凑不齐的分片不能永久占着 msgSeq。</summary>
+        private const long FragTtlMs = 15 * 1000;
+
         private void FeedChunk(string addr, byte[] value)
         {
             if (value == null || value.Length < ChunkHeaderSize) return;
@@ -1067,6 +1085,9 @@ namespace AhoChatA
             byte msgSeq = value[1];
             byte seq = value[2];
             byte total = value[3];
+            // 防御：total 为 0、或 seq 越界都是异常帧（旧消息残片 / 干扰），直接丢，
+            // 否则会把 Received 加到 >= total 提前触发 Assemble，用残缺数据解码 → 整条消息丢失。
+            if (total == 0 || seq >= total) return;
             var body = new byte[value.Length - ChunkHeaderSize];
             Buffer.BlockCopy(value, ChunkHeaderSize, body, 0, body.Length);
 
@@ -1074,17 +1095,33 @@ namespace AhoChatA
             FragBuf buf;
             lock (p.InFrags)
             {
-                if (!p.InFrags.TryGetValue(msgSeq, out buf))
+                // 顺带清理超时残片：同一 msgSeq 在 TTL 内没凑齐就丢弃，防止 msgSeq 回绕后
+                // 用旧的分片拼进新消息，也避免被遗弃的缓冲区无限累积（长会话内存泄漏）。
+                if (p.InFrags.Count > 0)
                 {
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    var expired = new List<byte>();
+                    foreach (var kv in p.InFrags)
+                        if (now - kv.Value.CreatedAt > FragTtlMs) expired.Add(kv.Key);
+                    foreach (var k in expired) p.InFrags.Remove(k);
+                }
+
+                if (!p.InFrags.TryGetValue(msgSeq, out buf) || buf.Total != total)
+                {
+                    // 同 msgSeq 但 total 变了：是回绕后的新消息，用新缓冲覆盖旧的。
                     buf = new FragBuf { Total = total };
                     p.InFrags[msgSeq] = buf;
                 }
                 if (!buf.Chunks.ContainsKey(seq)) { buf.Chunks[seq] = body; buf.Received++; }
             }
-            if (buf.Received >= total)
+            // 用实际的 Chunks 数量判定完成，而非可能被异常帧污染的 Received。
+            if (buf.Chunks.Count >= total && buf.Chunks.Count == total)
             {
                 var raw = buf.Assemble();
-                lock (p.InFrags) p.InFrags.Remove(msgSeq);
+                lock (p.InFrags)
+                {
+                    if (p.InFrags.TryGetValue(msgSeq, out var cur) && cur == buf) p.InFrags.Remove(msgSeq);
+                }
                 HandleIncomingBytes(raw, addr);
             }
         }
